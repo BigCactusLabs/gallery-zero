@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 # Install Gallery Zero color themes into macOS Terminal.app (without Gatekeeper
-# quarantine), or into Ghostty, iTerm2, kitty, WezTerm, Alacritty or Warp.
+# quarantine), or into Ghostty, iTerm2, kitty, WezTerm, Alacritty, Warp or Rex.
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/BigCactusLabs/gallery-zero/main/install.sh | sh
@@ -23,13 +23,13 @@ Examples:
   install.sh                      Install all 56 themes into macOS Terminal.app
   install.sh rothko demuth        Install only the Rothko and Demuth collections
   install.sh "De Amaral" monet    Names are case- and space-insensitive
-  install.sh -t ghostty           Install all 56 into Ghostty (or iterm2, kitty, wezterm, alacritty, warp)
+  install.sh -t ghostty           Install all 56 into Ghostty (or iterm2, kitty, wezterm, alacritty, warp, rex)
   install.sh --dry-run rothko     Preview what would be installed
   install.sh --list               List available collections
 
 Options:
   -t, --terminal APP              Where to install: terminal (macOS Terminal.app, the default),
-                                  ghostty, iterm2, kitty, wezterm, alacritty or warp
+                                  ghostty, iterm2, kitty, wezterm, alacritty, warp or rex
   -c, --collection, --pack NAME   Install only the named collection(s) (repeatable or comma-separated)
   -l, --list                      List available collections and exit
       --dry-run                   Show what would be installed without changing anything
@@ -126,7 +126,7 @@ case "${app_key%.app}" in
   *) needs_mac=0 ;;
 esac
 if [ "$list_only" -eq 0 ] && [ "$needs_mac" -eq 1 ] && [ "$(uname -s)" != "Darwin" ]; then
-  printf 'error: Terminal.app and iTerm2 are macOS-only. On Linux, add --terminal ghostty, kitty, wezterm, alacritty or warp.\n' >&2
+  printf 'error: Terminal.app and iTerm2 are macOS-only. On Linux, add --terminal ghostty, kitty, wezterm, alacritty, warp or rex.\n' >&2
   exit 2
 fi
 

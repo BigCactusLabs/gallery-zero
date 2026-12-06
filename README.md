@@ -1,6 +1,6 @@
 # Gallery Zero
 
-56 free color themes for macOS Terminal, Ghostty, iTerm2, kitty, WezTerm, Alacritty and Warp, drawn from the work of eight artists. Install all 56 from the command line, or download them one at a time from the gallery.
+56 free color themes for macOS Terminal, Ghostty, iTerm2, kitty, WezTerm, Alacritty, Warp and Rex, drawn from the work of eight artists. Install all 56 from the command line, or download them one at a time from the gallery.
 
 [![Two terminal previews in museum frames. Rothko’s Four Darks in Red sets pale rose text on oxblood. Demuth’s My Egypt sets brick orange and sky blue on ivory.](.github/gallery-preview.jpg)](https://bigcactuslabs.github.io/gallery-zero/)
 
@@ -17,7 +17,7 @@ curl -fsSL https://raw.githubusercontent.com/BigCactusLabs/gallery-zero/main/ins
 # Or install only specific packs (condo, de-amaral, demuth, monet, pelton, riley, rothko, tanaka):
 curl -fsSL https://raw.githubusercontent.com/BigCactusLabs/gallery-zero/main/install.sh | sh -s -- rothko demuth
 
-# Or install into another terminal (ghostty, iterm2, kitty, wezterm, alacritty, warp):
+# Or install into another terminal (ghostty, iterm2, kitty, wezterm, alacritty, warp, rex):
 curl -fsSL https://raw.githubusercontent.com/BigCactusLabs/gallery-zero/main/install.sh | sh -s -- --terminal ghostty
 ```
 
@@ -178,7 +178,7 @@ open "demuth/Demuth — My Egypt.terminal"
 
 ## Other terminals
 
-The same 56 palettes hang in six more terminals. Add `--terminal` to the installer, or download the files from the gallery site or [`terminals/`](terminals/):
+The same 56 palettes hang in seven more terminals. Add `--terminal` to the installer, or download the files from the gallery site or [`terminals/`](terminals/):
 
 | Terminal | `--terminal` | Installs to | Then |
 | --- | --- | --- | --- |
@@ -188,11 +188,19 @@ The same 56 palettes hang in six more terminals. Add `--terminal` to the install
 | [WezTerm](https://wezterm.org) | `wezterm` | `~/.config/wezterm/colors` | Set `config.color_scheme = "Rothko — Four Darks in Red"`. |
 | [Alacritty](https://alacritty.org) | `alacritty` | `~/.config/alacritty/themes` | Add the file's path to `import` under `[general]` in `alacritty.toml`. |
 | [Warp](https://www.warp.dev) | `warp` | `~/.warp/themes` (Linux: `~/.local/share/warp-terminal/themes`) | Choose it in **Settings → Appearance → Themes**. |
+| [Rex](https://www.superlogical.com/rex) | `rex` | `~/.config/rex/` + `~/.local/bin/g0` | Run `rex config reload`, then press `Option+Cmd+G` (pane), `Option+Shift+Cmd+G` (tab), or run `g0`. |
 
 ```sh
 # Just the Rothko and Demuth rooms, into kitty:
 curl -fsSL https://raw.githubusercontent.com/BigCactusLabs/gallery-zero/main/install.sh | sh -s -- --terminal kitty rothko demuth
+
+# Per-pane, per-tab and per-session themes in Rex:
+curl -fsSL https://raw.githubusercontent.com/BigCactusLabs/gallery-zero/main/install.sh | sh -s -- --terminal rex
 ```
+
+In **Rex**, the built-in theme setting is app-wide, so `--terminal rex` installs a small Lua module (`~/.config/rex/gallery_zero.lua`, wired into `init.lua` without overwriting existing config) and a `g0` CLI (`~/.local/bin/g0`) that paint individual panes, tabs or whole sessions independently via OSC escape sequences — even while Vim or an agent is running. On desktop with [`fzf`](https://github.com/junegunn/fzf) installed, `Option+Cmd+G` opens a compact floating truecolor picker grouped by artist with canvas previews, favorites (`Ctrl-S`), recents, dark/light filters (`Ctrl-D`/`Ctrl-L`/`Ctrl-A`), and one-key tab sync (`Ctrl-T`); without `fzf` or on iOS, it falls back automatically to Rex's native Command Palette. To also add all 56 palettes to **Rex → Settings → Themes** for app-wide defaults and UI tinting, enable **Settings → General → Remote Control** and run `g0 --import-rex` (or import any Ghostty file from [`terminals/ghostty/`](terminals/ghostty/)).
+
+![Two Rex panes side by side wearing Pelton's Orbits (dark indigo) and Tanaka's Neon District (gallery white), with the floating Gallery Zero truecolor theme picker hovering in the center.](.github/rex-preview.jpg)
 
 The installer honours `XDG_CONFIG_HOME` and `KITTY_CONFIG_DIRECTORY`, and runs on Linux for every terminal except Terminal.app and iTerm2. Running it again updates only the themes that changed. `--prune` removes Gallery Zero themes that have left the gallery. It deletes only a file that opens with the exact header the gallery writes for the work it is named after, so a theme of your own stays even when it shares an artist's name or credits the gallery.
 

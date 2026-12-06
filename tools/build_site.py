@@ -235,8 +235,12 @@ INSTALL_HELP = {
     "warp": "Put a file in <code>~/.warp/themes</code> (Linux: <code>~/.local/share/warp-terminal/themes</code>), "
             "then choose it in Warp &rsaquo; Settings "
             "&rsaquo; Appearance &rsaquo; Themes.",
+    "rex": "Import any Ghostty theme file in Rex &rsaquo; Settings &rsaquo; Themes &rsaquo; Import Theme, "
+           "or run the installer below for per-pane, per-tab and per-session themes "
+           "(<code>Option+Cmd+G</code> and <code>g0</code>).",
 }
-TERMINAL_LABELS = {"terminal": "Terminal"} | {port.app: port.label for port in ports.PORTS}
+TERMINAL_PORT_ALIAS = {"rex": "ghostty"}
+TERMINAL_LABELS = {"terminal": "Terminal"} | {port.app: port.label for port in ports.PORTS} | {"rex": "Rex"}
 
 
 def install_cmd(app: str) -> str:
@@ -296,12 +300,19 @@ def render(collections: list[dict]) -> str:
     description = (f"{total} color themes for macOS {', '.join(labels[:-1])} and {labels[-1]}, after paintings by "
                    "Mark Rothko, Olga de Amaral, George Condo, Claude Monet, Atsuko Tanaka, Bridget Riley, "
                    "Agnes Pelton and Charles Demuth.")
-    terminals = {
-        app: {"label": label, "ext": ports.BY_APP[app].extension if app in ports.BY_APP else ".terminal",
-              "unsafe": ports.BY_APP[app].unsafe if app in ports.BY_APP else "",
-              "help": INSTALL_HELP[app], "cliLabel": cli_label(app), "cmd": install_cmd(app)}
-        for app, label in TERMINAL_LABELS.items()
-    }
+    terminals = {}
+    for app, label in TERMINAL_LABELS.items():
+        dl_app = TERMINAL_PORT_ALIAS.get(app, app)
+        port = ports.BY_APP.get(dl_app)
+        terminals[app] = {
+            "label": label,
+            "port": dl_app,
+            "ext": port.extension if port else ".terminal",
+            "unsafe": port.unsafe if port else "",
+            "help": INSTALL_HELP[app],
+            "cliLabel": cli_label(app),
+            "cmd": install_cmd(app),
+        }
     pills = "".join(
         f'<label><input type="radio" name="terminal" value="{app}"{" checked" if i == 0 else ""}>'
         f'<span>{html.escape(label)}</span></label>'
@@ -566,8 +577,8 @@ Two of the frames are generated images. The other two are at The Met: a French o
 // A work's file for the picked terminal; port names drop the characters that terminal can't take.
 function fileOf(name, terminalFile) {{
   if (app === 'terminal') return terminalFile;
-  const t = TERMINALS[app];
-  return 'terminals/' + app + '/' + encodeURIComponent([...name].filter(ch => !t.unsafe.includes(ch)).join('') + t.ext);
+  const t = TERMINALS[app], dl = t.port || app;
+  return 'terminals/' + dl + '/' + encodeURIComponent([...name].filter(ch => !t.unsafe.includes(ch)).join('') + t.ext);
 }}
 const works = {hero_data};
 const term = document.querySelector('.hero-term');
@@ -616,7 +627,7 @@ show(0); run();
 
 function pick(next, remember) {{
   app = next;
-  const t = TERMINALS[app], suffix = app === 'terminal' ? '' : '-' + app;
+  const t = TERMINALS[app], dl = t.port || app, suffix = dl === 'terminal' ? '' : '-' + dl;
   document.querySelectorAll('a.dl[data-name]').forEach(a => a.href = fileOf(a.dataset.name, a.dataset.file));
   document.querySelectorAll('a.dl[data-room]').forEach(a => a.href = 'gallery-zero-' + a.dataset.room + suffix + '.zip');
   document.getElementById('dl-all').href = 'gallery-zero' + suffix + '.zip';

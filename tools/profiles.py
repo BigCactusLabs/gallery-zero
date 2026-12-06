@@ -85,8 +85,19 @@ COLOR_KEYS = {
 
 
 PORTS_DIR = ports.PORTS_DIR
-TERMINAL_APPS = ("terminal",) + tuple(port.app for port in ports.PORTS)
+TERMINAL_APPS = ("terminal",) + tuple(port.app for port in ports.PORTS) + ("rex",)
 APP_ALIASES = {"apple-terminal": "terminal", "macos": "terminal", "iterm": "iterm2"}
+
+REX_INIT_SNIPPET = """-- Gallery Zero per-instance (pane / tab / session) theming
+local _gz_config = os.getenv("XDG_CONFIG_HOME")
+if not _gz_config or _gz_config == "" then
+  _gz_config = (os.getenv("HOME") or "") .. "/.config"
+end
+package.path = _gz_config .. "/rex/?.lua;" .. package.path
+require("gallery_zero").setup()
+rex.bind("alt+cmd+g", "gallery_zero_pane")
+rex.bind("alt+shift+cmd+g", "gallery_zero_tab")
+"""
 
 
 class RepositoryError(ValueError):
@@ -885,6 +896,126 @@ def _install_port(
     return int(bool(stale_after))
 
 
+def rex_paths(env: Mapping[str, str]) -> tuple[Path, Path, Path, Path, Path]:
+    """Return (rex_dir, themes_dir, lua_path, init_path, bin_path) for Rex installation."""
+    home = Path(env.get("HOME") or Path.home())
+    config = Path(env["XDG_CONFIG_HOME"]) if env.get("XDG_CONFIG_HOME") else home / ".config"
+    rex_dir = config / "rex"
+    themes_dir = rex_dir / "gallery-zero" / "themes"
+    bin_dir = Path(env["GALLERY_ZERO_BIN_DIR"]) if env.get("GALLERY_ZERO_BIN_DIR") else home / ".local" / "bin"
+    return rex_dir, themes_dir, rex_dir / "gallery_zero.lua", rex_dir / "init.lua", bin_dir / "g0"
+
+
+def _is_rex_collection_file(path: Path) -> bool:
+    """True when path looks like a Gallery Zero collection spec installed by this tool."""
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(doc, dict)
+        and isinstance(doc.get("collection"), str)
+        and isinstance(doc.get("artist"), str)
+        and isinstance(doc.get("themes"), list)
+    )
+
+
+def plan_rex_install(
+    root: Path,
+    records: Sequence[ProfileRecord],
+    env: Mapping[str, str],
+    *,
+    all_collections: bool = False,
+) -> tuple[list[tuple[str, Path, str, bool]], list[tuple[str, Path]]]:
+    """Return (writes as (label, path, content, executable), retired theme specs)."""
+    _, themes_dir, lua_path, init_path, bin_path = rex_paths(env)
+    writes: list[tuple[str, Path, str, bool]] = []
+
+    specs_by_collection: dict[str, Path] = {}
+    for record in records:
+        specs_by_collection.setdefault(record.collection, record.spec_path)
+
+    wanted_files: set[str] = set()
+    for collection in sorted(specs_by_collection):
+        spec_path = specs_by_collection[collection]
+        dest = themes_dir / spec_path.name
+        wanted_files.add(_nfc(dest.name))
+        content = spec_path.read_text(encoding="utf-8")
+        if not dest.is_file() or dest.read_text(encoding="utf-8") != content:
+            writes.append((f"themes/{spec_path.name}", dest, content, False))
+
+    retired: list[tuple[str, Path]] = []
+    if all_collections and themes_dir.is_dir():
+        for path in sorted(themes_dir.glob("*.json")):
+            if _nfc(path.name) not in wanted_files and _is_rex_collection_file(path):
+                retired.append((_nfc(path.name), path))
+
+    rex_assets = root / "tools" / "rex"
+    lua_content = (rex_assets / "gallery_zero.lua").read_text(encoding="utf-8")
+    if not lua_path.is_file() or lua_path.read_text(encoding="utf-8") != lua_content:
+        writes.append(("gallery_zero.lua", lua_path, lua_content, False))
+
+    bin_content = (rex_assets / "g0").read_text(encoding="utf-8")
+    needs_bin = (
+        not bin_path.is_file()
+        or bin_path.read_text(encoding="utf-8") != bin_content
+        or not os.access(bin_path, os.X_OK)
+    )
+    if needs_bin:
+        writes.append(("g0", bin_path, bin_content, True))
+
+    if not init_path.is_file():
+        starter = "-- Rex configuration (~/.config/rex/init.lua)\n\n" + REX_INIT_SNIPPET
+        writes.append(("init.lua (create)", init_path, starter, False))
+    else:
+        existing_init = init_path.read_text(encoding="utf-8")
+        if "gallery_zero" not in existing_init:
+            sep = "" if existing_init.endswith("\n\n") else ("\n" if existing_init.endswith("\n") else "\n\n")
+            writes.append(("init.lua (append Gallery Zero block)", init_path, existing_init + sep + REX_INIT_SNIPPET, False))
+
+    return writes, retired
+
+
+def _install_rex(
+    root: Path,
+    records: Sequence[ProfileRecord],
+    *,
+    all_collections: bool,
+    dry_run: bool,
+    prune: bool,
+    env: Mapping[str, str],
+) -> int:
+    rex_dir, _, _, _, bin_path = rex_paths(env)
+    writes, retired = plan_rex_install(root, records, env, all_collections=all_collections)
+    for label, _, _, _ in writes:
+        print(f"install: {label}")
+    for name, _ in retired:
+        print(f"{'prune' if prune else 'retired (keep; --prune deletes)'}: {name}")
+    if dry_run:
+        print(f"THEMES={len(records)} STALE={len(writes)} RETIRED={len(retired)} DIR={rex_dir}")
+        return 0
+    for _, path, content, executable in writes:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        if executable:
+            path.chmod(0o755)
+    if prune:
+        for name, path in retired:
+            path.unlink()
+            print(f"pruned: {name}")
+    stale_after, retired_after = plan_rex_install(root, records, env, all_collections=all_collections)
+    print(f"THEMES={len(records)} STALE={len(stale_after)} RETIRED={len(retired_after)} DIR={rex_dir}")
+    print(
+        "Reload Rex config with `rex config reload`, then press Option+Cmd+G (pane) or "
+        "Option+Shift+Cmd+G (tab), or run `g0` in any pane."
+    )
+    print(
+        f"Make sure {bin_path.parent} is on your PATH (and install fzf for the floating truecolor picker; "
+        "otherwise Rex's Command Palette picker is used). For app-wide themes in Rex Settings, run `g0 --import-rex`."
+    )
+    return int(bool(stale_after))
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -914,7 +1045,7 @@ def _parser() -> argparse.ArgumentParser:
         metavar="APP",
         help=(
             "install-terminal: the terminal to install into: terminal (macOS Terminal.app, "
-            "the default), ghostty, iterm2, kitty, wezterm, alacritty or warp"
+            "the default), ghostty, iterm2, kitty, wezterm, alacritty, warp or rex"
         ),
     )
     parser.add_argument(
@@ -968,6 +1099,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         except RepositoryError as error:
             print(f"error: {error}", file=sys.stderr)
             return 2
+        if app == "rex":
+            return _install_rex(
+                arguments.root.resolve(),
+                selected,
+                all_collections=not bool(arguments.collections),
+                dry_run=arguments.dry_run,
+                prune=arguments.prune,
+                env=os.environ,
+            )
         if app != "terminal":
             return _install_port(
                 app,
