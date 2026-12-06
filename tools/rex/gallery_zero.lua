@@ -48,10 +48,12 @@ local function dir_has_json(dir)
 end
 
 local function detect_themes_dir()
-  local candidates = {
-    os.getenv("GALLERY_ZERO_THEMES_DIR"),
-    CONFIG_HOME .. "/rex/gallery-zero/themes",
-  }
+  local candidates = {}
+  local env_themes = os.getenv("GALLERY_ZERO_THEMES_DIR")
+  if env_themes and env_themes ~= "" then
+    candidates[#candidates + 1] = env_themes
+  end
+  candidates[#candidates + 1] = CONFIG_HOME .. "/rex/gallery-zero/themes"
   local repo_dir = os.getenv("GALLERY_ZERO_DIR")
   if repo_dir and repo_dir ~= "" then
     candidates[#candidates + 1] = repo_dir .. "/themes"

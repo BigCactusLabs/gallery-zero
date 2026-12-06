@@ -514,6 +514,27 @@ def resolve_local_tty() -> str:
         return "/dev/tty"
 
 
+def read_mode_file(path: str, default: str = "all") -> str:
+    if not path:
+        return default
+    try:
+        val = Path(path).read_text(encoding="utf-8").strip().lower()
+        if val in ("all", "dark", "light"):
+            return val
+    except OSError:
+        pass
+    return default
+
+
+def write_mode_file(path: str, mode: str) -> None:
+    if not path or mode not in ("all", "dark", "light"):
+        return
+    try:
+        Path(path).write_text(mode, encoding="utf-8")
+    except OSError:
+        pass
+
+
 def run_interactive_picker(
     all_themes: list[dict],
     themes_dir: Path,
@@ -542,97 +563,108 @@ def run_interactive_picker(
     artist_filter = ""
     query = initial_query
 
-    while True:
-        rows = build_fzf_rows(
-            all_themes,
-            mode_filter=mode,
-            artist_filter=artist_filter,
-            active_id=active_id,
-            has_tab_targets=has_tab,
-        )
+    with tempfile.TemporaryDirectory(prefix="g0-mode-") as mode_tmp:
+        mode_file = str(Path(mode_tmp) / "mode")
+        write_mode_file(mode_file, mode)
+        mode_file_flag = f" --mode-file {shlex.quote(mode_file)}"
 
-        active_flag = f" --active-id {shlex.quote(active_id)}" if active_id else ""
-        tab_flag = " --has-tab" if has_tab else ""
-        art_flag = f" --artist {shlex.quote(artist_filter)}" if artist_filter else ""
+        while True:
+            mode = read_mode_file(mode_file, mode)
+            rows = build_fzf_rows(
+                all_themes,
+                mode_filter=mode,
+                artist_filter=artist_filter,
+                active_id=active_id,
+                has_tab_targets=has_tab,
+            )
 
-        def reload_cmd(m: str) -> str:
-            return f"{self_cmd} --list-rows --mode {m}{art_flag}{active_flag}{tab_flag}"
+            active_flag = f" --active-id {shlex.quote(active_id)}" if active_id else ""
+            tab_flag = " --has-tab" if has_tab else ""
+            art_flag = f" --artist {shlex.quote(artist_filter)}" if artist_filter else ""
 
-        preview_cmd = f"{self_cmd} --preview {{1}}{active_flag}"
-        star_cmd = f"{self_cmd} --toggle-fav {{1}}"
+            reload_current = f"{self_cmd} --list-rows{mode_file_flag}{art_flag}{active_flag}{tab_flag}"
 
-        scope_label = {"pane": "Pane", "tab": "Tab", "session": "Session"}.get(scope, "Pane")
-        mode_tag = "" if mode == "all" else f" [{mode}]"
-        prompt = f"{artist_filter.title() if artist_filter else scope_label}{mode_tag} > "
-        footer = "↵ apply · ^d dark · ^l light · ^a all · ^s fav · ^t tab · ^r rnd · esc cancel"
+            def switch_mode_bind(new_mode: str, prompt_text: str) -> str:
+                set_cmd = f"{self_cmd} --set-mode {new_mode}{mode_file_flag}"
+                return f"execute-silent({set_cmd})+reload({reload_current})+change-prompt({prompt_text})"
 
-        cmd = [
-            fzf,
-            "--ansi",
-            "--delimiter=\t",
-            "--with-nth=2..",
-            f"--prompt={prompt}",
-            "--layout=reverse",
-            "--info=inline-right",
-            "--expect=ctrl-t,ctrl-r",
-            "--header-first",
-            f"--footer={footer}",
-            "--bind", f"ctrl-d:reload({reload_cmd('dark')})+change-prompt({scope_label} [dark] > )",
-            "--bind", f"ctrl-l:reload({reload_cmd('light')})+change-prompt({scope_label} [light] > )",
-            "--bind", f"ctrl-a:reload({reload_cmd('all')})+change-prompt({scope_label} > )",
-            "--bind", f"ctrl-s:execute-silent({star_cmd})+reload({reload_cmd(mode)})",
-            "--preview", preview_cmd,
-            "--preview-window=right:36%:wrap",
-        ]
-        if floating:
-            cmd += ["--height=100%", "--margin=0,1", "--border=none"]
-        else:
-            cmd += ["--height=55%", "--min-height=15", "--border=rounded"]
+            preview_cmd = f"{self_cmd} --preview {{1}}{active_flag}"
+            star_cmd = f"{self_cmd} --toggle-fav {{1}}"
 
-        if query:
-            cmd += ["--query", query]
-            query = ""
+            scope_label = {"pane": "Pane", "tab": "Tab", "session": "Session"}.get(scope, "Pane")
+            prompt_base = artist_filter.title() if artist_filter else scope_label
+            mode_tag = "" if mode == "all" else f" [{mode}]"
+            prompt = f"{prompt_base}{mode_tag} > "
+            footer = "↵ apply · ^d dark · ^l light · ^a all · ^s fav · ^t tab · ^r rnd · esc cancel"
 
-        proc = subprocess.run(cmd, input="\n".join(rows), text=True, stdout=subprocess.PIPE)
-        if proc.returncode != 0 or not proc.stdout:
+            cmd = [
+                fzf,
+                "--ansi",
+                "--delimiter=\t",
+                "--with-nth=2..",
+                f"--prompt={prompt}",
+                "--layout=reverse",
+                "--info=inline-right",
+                "--expect=ctrl-t,ctrl-r",
+                "--header-first",
+                f"--footer={footer}",
+                "--bind", f"ctrl-d:{switch_mode_bind('dark', f'{prompt_base} [dark] > ')}",
+                "--bind", f"ctrl-l:{switch_mode_bind('light', f'{prompt_base} [light] > ')}",
+                "--bind", f"ctrl-a:{switch_mode_bind('all', f'{prompt_base} > ')}",
+                "--bind", f"ctrl-s:execute-silent({star_cmd})+reload({reload_current})",
+                "--preview", preview_cmd,
+                "--preview-window=right:36%:wrap",
+            ]
+            if floating:
+                cmd += ["--height=100%", "--margin=0,1", "--border=none"]
+            else:
+                cmd += ["--height=55%", "--min-height=15", "--border=rounded"]
+
+            if query:
+                cmd += ["--query", query]
+                query = ""
+
+            proc = subprocess.run(cmd, input="\n".join(rows), text=True, stdout=subprocess.PIPE)
+            mode = read_mode_file(mode_file, mode)
+            if proc.returncode != 0 or not proc.stdout:
+                return None, scope
+
+            out_lines = proc.stdout.splitlines()
+            key = out_lines[0] if len(out_lines) >= 1 else ""
+            selected_line = out_lines[1] if len(out_lines) >= 2 else ""
+            picked = selected_line.split("\t", 1)[0] if selected_line else ""
+
+            if key == "ctrl-r":
+                pool = [t for t in all_themes if mode == "all" or t["mode"] == mode]
+                if pool:
+                    return random.choice(pool)["id"], scope
+                continue
+
+            if key == "ctrl-t":
+                if picked and not picked.startswith("__"):
+                    return picked, "tab"
+                if active_id:
+                    return active_id, "tab"
+                continue
+
+            if picked == "__back__":
+                artist_filter = ""
+                continue
+            if picked.startswith("__hdr__:"):
+                continue
+            if picked.startswith("__artist__:"):
+                artist_filter = picked.split(":", 1)[1]
+                continue
+            if picked == "__apply_tab__":
+                if active_id:
+                    return active_id, "tab"
+                continue
+            if picked == "__reset__":
+                return "__reset__", scope
+            if picked:
+                return picked, scope
+
             return None, scope
-
-        out_lines = proc.stdout.splitlines()
-        key = out_lines[0] if len(out_lines) >= 1 else ""
-        selected_line = out_lines[1] if len(out_lines) >= 2 else ""
-        picked = selected_line.split("\t", 1)[0] if selected_line else ""
-
-        if key == "ctrl-r":
-            pool = [t for t in all_themes if mode == "all" or t["mode"] == mode]
-            if pool:
-                return random.choice(pool)["id"], scope
-            continue
-
-        if key == "ctrl-t":
-            if picked and not picked.startswith("__"):
-                return picked, "tab"
-            if active_id:
-                return active_id, "tab"
-            continue
-
-        if picked == "__back__":
-            artist_filter = ""
-            continue
-        if picked.startswith("__hdr__:"):
-            continue
-        if picked.startswith("__artist__:"):
-            artist_filter = picked.split(":", 1)[1]
-            continue
-        if picked == "__apply_tab__":
-            if active_id:
-                return active_id, "tab"
-            continue
-        if picked == "__reset__":
-            return "__reset__", scope
-        if picked:
-            return picked, scope
-
-        return None, scope
 
 
 def parse_pairs(blocks_csv: str, ttys_csv: str) -> list[tuple[str, str]]:
@@ -671,11 +703,17 @@ def main() -> int:
     parser.add_argument("--preview", metavar="ID", help=argparse.SUPPRESS)
     parser.add_argument("--list-rows", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--mode", choices=["all", "dark", "light"], default="all", help=argparse.SUPPRESS)
+    parser.add_argument("--mode-file", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--set-mode", choices=["all", "dark", "light"], default=None, help=argparse.SUPPRESS)
     parser.add_argument("--artist", default="", help=argparse.SUPPRESS)
     parser.add_argument("--active-id", default="", help=argparse.SUPPRESS)
     parser.add_argument("--has-tab", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--toggle-fav", metavar="ID", help=argparse.SUPPRESS)
     args = parser.parse_args()
+
+    if args.set_mode is not None:
+        write_mode_file(args.mode_file, args.set_mode)
+        return 0
 
     if args.toggle_fav is not None:
         toggle_favorite(args.toggle_fav)
@@ -730,9 +768,10 @@ def main() -> int:
         return import_into_rex(all_themes)
 
     if args.list_rows:
+        active_mode = read_mode_file(args.mode_file, args.mode) if args.mode_file else args.mode
         rows = build_fzf_rows(
             all_themes,
-            mode_filter=args.mode,
+            mode_filter=active_mode,
             artist_filter=args.artist,
             active_id=args.active_id or None,
             has_tab_targets=args.has_tab,

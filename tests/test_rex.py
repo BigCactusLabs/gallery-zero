@@ -182,6 +182,25 @@ class RexG0CliTests(unittest.TestCase):
             self.assertIn("Four Darks in Red", dark_rows.stdout)
             self.assertNotIn("My Egypt", dark_rows.stdout)
 
+            # Mode file keeps --set-mode and --list-rows synchronized across filter toggles
+            mode_file = base / "mode"
+            subprocess.run(
+                [sys.executable, str(g0), "--set-mode", "light", "--mode-file", str(mode_file)],
+                env=env, check=True,
+            )
+            light_rows = subprocess.run(
+                [sys.executable, str(g0), "--list-rows", "--mode-file", str(mode_file)],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            self.assertIn("My Egypt", light_rows.stdout)
+            self.assertNotIn("Four Darks in Red", light_rows.stdout)
+
+    def test_lua_candidates_build_densely_when_override_env_unset(self) -> None:
+        lua_src = (ROOT / "tools" / "rex" / "gallery_zero.lua").read_text(encoding="utf-8")
+        # Ensure detect_themes_dir appends optional env vars instead of placing nil at index 1
+        self.assertIn("local candidates = {}", lua_src)
+        self.assertNotIn('{\n    os.getenv("GALLERY_ZERO_THEMES_DIR"),', lua_src)
+
     def test_g0_ghostty_renderer_matches_ports(self) -> None:
         # Import tools/rex/g0 as a module to compare render_ghostty_theme with ports.ghostty
         import importlib.machinery
