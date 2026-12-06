@@ -35,6 +35,7 @@ class SiteTest(unittest.TestCase):
             self.assertEqual(og[:8], b"\x89PNG\r\n\x1a\n")
             self.assertEqual(struct.unpack(">II", og[16:24]), OG_SIZE)
             self.assertIn(f'{OG_NAME}"', page)
+            self.assertIn(f'<meta name="twitter:image" content="https://bigcactuslabs.github.io/gallery-zero/{OG_NAME}">', page)
             for i, frame in enumerate(FRAMES):
                 self.assertEqual((out / frame["file"]).read_bytes()[8:12], b"WEBP")
                 self.assertIn(f'<img class="frame f{i}" src="{frame["file"]}"', page)

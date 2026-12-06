@@ -354,6 +354,10 @@ TEMPLATE = """<!doctype html>
 <meta property="og:image:height" content="{og_h}">
 <meta property="og:image:alt" content="Gallery Zero: eight terminal windows, each in a theme after a different painter, stacked beside the title.">
 <meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Gallery Zero">
+<meta name="twitter:description" content="{description}">
+<meta name="twitter:image" content="{site}{og}">
+<meta name="twitter:image:alt" content="Gallery Zero: eight terminal windows, each in a theme after a different painter, stacked beside the title.">
 <meta name="color-scheme" content="light dark">
 <link rel="icon" href="data:image/svg+xml,{favicon}">
 <style>
