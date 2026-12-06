@@ -1,0 +1,859 @@
+#!/usr/bin/env python3
+"""g0 — Compact per-instance Gallery Zero theme switcher for Rex (and OSC terminals).
+
+Features:
+  - Compact truecolor fzf picker grouped by artist, with canvas preview pane
+  - Floating truecolor picker mode (--float) for Rex's Option+Cmd+G hotkey
+  - Shared state (~/.config/rex/g0-state.json): active ✓ tracking, recents, favorites ★
+  - Instant in-picker toggles: Ctrl-D (Dark), Ctrl-L (Light), Ctrl-A (All),
+    Ctrl-S (Favorite), Ctrl-T (Apply to Tab), Ctrl-R (Random)
+
+Usage:
+  g0                         Compact fzf picker grouped by artist with preview
+  g0 <query>                 Apply matching theme to this pane (e.g. g0 rothko, g0 "my egypt")
+  g0 --tab [query]           Apply to every pane in the current Rex tab
+  g0 --session [query]       Apply to every pane in the current Rex session
+  g0 --random [--dark|--light]
+                             Apply a random Gallery Zero theme
+  g0 --current               Show the current pane's active Gallery Zero theme
+  g0 --reset | g0 reset      Reset back to Rex's default theme
+  g0 --list [--dark|--light] List all themes grouped by artist with primary swatches
+  g0 --import-rex            Import installed themes into Rex.app Settings > Themes
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import random
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections import defaultdict
+from pathlib import Path
+
+CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+STATE_FILE = CONFIG_HOME / "rex/g0-state.json"
+
+ANSI_KEYS = [
+    "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
+    "bright_black", "bright_red", "bright_green", "bright_yellow",
+    "bright_blue", "bright_magenta", "bright_cyan", "bright_white",
+]
+
+GHOSTTY_UNSAFE = ",:="
+RESET_SEQ = "\x1b]104\x07\x1b]110\x07\x1b]111\x07\x1b]112\x07\x1b]117\x07"
+DIM = "\x1b[2m"
+BOLD = "\x1b[1m"
+RST = "\x1b[0m"
+MAX_RECENTS = 5
+
+
+def resolve_themes_dir(explicit: str = "") -> Path:
+    candidates: list[Path] = []
+    if explicit:
+        candidates.append(Path(explicit))
+    if os.environ.get("GALLERY_ZERO_THEMES_DIR"):
+        candidates.append(Path(os.environ["GALLERY_ZERO_THEMES_DIR"]))
+    candidates.append(CONFIG_HOME / "rex/gallery-zero/themes")
+    if os.environ.get("GALLERY_ZERO_DIR"):
+        candidates.append(Path(os.environ["GALLERY_ZERO_DIR"]) / "themes")
+    # Running directly from a cloned repo (tools/rex/g0 -> ../../themes)
+    candidates.append(Path(__file__).resolve().parent.parent.parent / "themes")
+    for path in candidates:
+        if path.is_dir() and any(path.glob("*.json")):
+            return path
+    return CONFIG_HOME / "rex/gallery-zero/themes"
+
+
+def find_bin(name: str, fallbacks: list[str]) -> str | None:
+    found = shutil.which(name)
+    if found:
+        return found
+    for path in fallbacks:
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def find_fzf() -> str | None:
+    return find_bin("fzf", ["/opt/homebrew/bin/fzf", "/usr/local/bin/fzf", "/usr/bin/fzf"])
+
+
+def find_rex() -> str | None:
+    home = str(Path.home())
+    return find_bin(
+        "rex",
+        [
+            f"{home}/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex",
+            "/opt/homebrew/bin/rex",
+            "/usr/local/bin/rex",
+            "/usr/bin/rex",
+        ],
+    )
+
+
+def hex_to_rgb(h: str) -> tuple[int, int, int]:
+    h = h.lstrip("#")
+    return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+
+
+def luminance(h: str) -> float:
+    r, g, b = hex_to_rgb(h)
+    return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
+
+
+def load_state() -> dict:
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            return {
+                "panes": data.get("panes") if isinstance(data.get("panes"), dict) else {},
+                "recents": data.get("recents") if isinstance(data.get("recents"), list) else [],
+                "favorites": data.get("favorites") if isinstance(data.get("favorites"), list) else [],
+            }
+    except (OSError, ValueError):
+        pass
+    return {"panes": {}, "recents": [], "favorites": []}
+
+
+def save_state(state: dict) -> None:
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".g0-state-", dir=str(STATE_FILE.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, indent=2)
+            fh.write("\n")
+        os.replace(tmp, STATE_FILE)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def record_applied(block_ids: list[str], theme_id: str | None) -> None:
+    state = load_state()
+    if theme_id is None:
+        for bid in block_ids:
+            if bid:
+                state["panes"].pop(bid, None)
+    else:
+        for bid in block_ids:
+            if bid:
+                state["panes"][bid] = theme_id
+        recents = [r for r in state["recents"] if r != theme_id]
+        recents.insert(0, theme_id)
+        state["recents"] = recents[:MAX_RECENTS]
+    save_state(state)
+
+
+def toggle_favorite(theme_id: str) -> bool:
+    if not theme_id or theme_id.startswith("__"):
+        return False
+    state = load_state()
+    favs = list(state["favorites"])
+    if theme_id in favs:
+        favs.remove(theme_id)
+        added = False
+    else:
+        favs.insert(0, theme_id)
+        added = True
+    state["favorites"] = favs
+    save_state(state)
+    return added
+
+
+def load_single_theme(themes_dir: Path, theme_id: str) -> dict | None:
+    """Fast path: read only the single collection JSON needed for preview."""
+    if "/" not in theme_id:
+        return None
+    coll, slug = theme_id.split("/", 1)
+    path = themes_dir / f"{coll}.json"
+    if not path.is_file():
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    artist = doc.get("artist", coll)
+    for entry in doc.get("themes", []):
+        if entry.get("slug") == slug:
+            colors = entry["colors"]
+            return {
+                "id": theme_id,
+                "collection": coll,
+                "artist": artist,
+                "name": entry["name"],
+                "slug": slug,
+                "title": f"{artist} — {entry['name']}",
+                "mode": "light" if luminance(colors["background"]) >= 0.35 else "dark",
+                "colors": colors,
+            }
+    return None
+
+
+def load_themes(themes_dir: Path) -> list[dict]:
+    themes: list[dict] = []
+    for path in sorted(glob.glob(str(themes_dir / "*.json"))):
+        with open(path, "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+        artist = doc.get("artist", doc.get("collection", ""))
+        coll = doc.get("collection", "")
+        for entry in doc.get("themes", []):
+            colors = entry["colors"]
+            mode = "light" if luminance(colors["background"]) >= 0.35 else "dark"
+            themes.append(
+                {
+                    "id": f"{coll}/{entry['slug']}",
+                    "collection": coll,
+                    "artist": artist,
+                    "name": entry["name"],
+                    "slug": entry["slug"],
+                    "title": f"{artist} — {entry['name']}",
+                    "mode": mode,
+                    "colors": colors,
+                }
+            )
+    themes.sort(key=lambda t: (t["artist"], t["name"]))
+    return themes
+
+
+def group_by_artist(themes: list[dict]) -> list[tuple[str, str, list[dict]]]:
+    grouped: dict[str, list[dict]] = defaultdict(list)
+    artist_name: dict[str, str] = {}
+    for t in themes:
+        grouped[t["collection"]].append(t)
+        artist_name[t["collection"]] = t["artist"]
+    return sorted(
+        [(artist_name[c], c, ts) for c, ts in grouped.items()],
+        key=lambda x: x[0],
+    )
+
+
+def osc_sequence(colors: dict) -> str:
+    parts = [f"\x1b]4;{idx};{colors[key]}\x07" for idx, key in enumerate(ANSI_KEYS) if key in colors]
+    if "foreground" in colors:
+        parts.append(f"\x1b]10;{colors['foreground']}\x07")
+    if "background" in colors:
+        parts.append(f"\x1b]11;{colors['background']}\x07")
+    if "cursor" in colors:
+        parts.append(f"\x1b]12;{colors['cursor']}\x07")
+    if "selection" in colors:
+        parts.append(f"\x1b]17;{colors['selection']}\x07")
+    return "".join(parts)
+
+
+def render_ghostty_theme(theme: dict) -> str:
+    c = theme["colors"]
+    anchor = f"{theme['collection']}-{theme['slug']}"
+    lines = [
+        f"# {theme['title']}",
+        f"# Gallery Zero · CC BY 4.0 · https://bigcactuslabs.github.io/gallery-zero/#{anchor}",
+    ]
+    lines += [f"palette = {i}={c[k]}" for i, k in enumerate(ANSI_KEYS)]
+    lines += [
+        f"background = {c['background']}",
+        f"foreground = {c['foreground']}",
+        f"cursor-color = {c['cursor']}",
+        f"cursor-text = {c['cursor_text']}",
+        f"selection-background = {c['selection']}",
+        "selection-foreground = cell-foreground",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def fg_rgb(h: str) -> str:
+    r, g, b = hex_to_rgb(h)
+    return f"\x1b[38;2;{r};{g};{b}m"
+
+
+def bg_rgb(h: str) -> str:
+    r, g, b = hex_to_rgb(h)
+    return f"\x1b[48;2;{r};{g};{b}m"
+
+
+def primary_swatch(colors: dict) -> str:
+    bg = bg_rgb(colors["background"])
+    cur = fg_rgb(colors.get("cursor", colors["foreground"]))
+    return f"{bg}{cur} ● {RST}"
+
+
+def write_ttys(ttys: list[str], seq: str) -> None:
+    payload = seq.encode("ascii")
+    if not ttys:
+        try:
+            with open("/dev/tty", "wb") as tty:
+                tty.write(payload)
+                tty.flush()
+        except OSError:
+            sys.stdout.write(seq)
+            sys.stdout.flush()
+        return
+    for path in ttys:
+        if not path:
+            continue
+        try:
+            with open(path, "wb") as fh:
+                fh.write(payload)
+                fh.flush()
+        except OSError:
+            pass
+
+
+def render_preview(theme: dict, is_active: bool = False, is_fav: bool = False) -> str:
+    c = theme["colors"]
+    bg = bg_rgb(c["background"])
+    fg = fg_rgb(c["foreground"])
+    bold = fg_rgb(c.get("bold", c["foreground"]))
+    cur = bg_rgb(c["cursor"]) + fg_rgb(c.get("cursor_text", c["background"]))
+    width = 30
+
+    def line(content: str, vis_len: int) -> str:
+        pad = max(0, width - vis_len)
+        return f"{bg}{fg}  {content}{' ' * pad}  {RST}"
+
+    badges = ("✓ " if is_active else "") + ("★ " if is_fav else "")
+    header = (badges + theme["name"])[:width]
+    sub = f"{theme['artist']} · {c['background']} · {theme['mode']}"
+    norm_chips = "".join(f"{bg_rgb(c[k])}  " for k in ANSI_KEYS[:8]) + bg
+    bright_chips = "".join(f"{bg_rgb(c[k])}  " for k in ANSI_KEYS[8:]) + bg
+
+    rows = [
+        line("", 0),
+        line(f"{bold}{header}{fg}", len(header)),
+        line(sub[:width], min(len(sub), width)),
+        line("", 0),
+        line(f"{fg_rgb(c['green'])}~/code{fg} {fg_rgb(c['yellow'])}main{fg} {fg_rgb(c['magenta'])}${fg} ls {cur} {bg}", 18),
+        line(f"{fg_rgb(c['red'])}err{fg} {fg_rgb(c['blue'])}dir{fg} {fg_rgb(c['cyan'])}link{fg}", 12),
+        line("", 0),
+        line(f"0-7  {norm_chips}{fg}", 21),
+        line(f"8-15 {bright_chips}{fg}", 21),
+        line("", 0),
+    ]
+    return "\n".join(rows)
+
+
+def render_artist_preview(artist: str, themes: list[dict], active_id: str | None, favs: set[str]) -> str:
+    rows = ["", f"  {BOLD}{artist}{RST} {DIM}({len(themes)}){RST}", ""]
+    for t in themes:
+        c = t["colors"]
+        mark = "✓" if t["id"] == active_id else ("★" if t["id"] in favs else " ")
+        rows.append(f"  {primary_swatch(c)} {mark} {t['name']} {DIM}{c['background']}{RST}")
+    rows.append("")
+    return "\n".join(rows)
+
+
+def build_fzf_rows(
+    all_themes: list[dict],
+    mode_filter: str = "all",
+    artist_filter: str = "",
+    active_id: str | None = None,
+    has_tab_targets: bool = False,
+) -> list[str]:
+    state = load_state()
+    fav_list = state.get("favorites", [])
+    fav_set = set(fav_list)
+    recents = state.get("recents", [])
+    by_id = {t["id"]: t for t in all_themes}
+
+    themes = all_themes
+    if mode_filter == "dark":
+        themes = [t for t in themes if t["mode"] == "dark"]
+    elif mode_filter == "light":
+        themes = [t for t in themes if t["mode"] == "light"]
+
+    def fmt_row(t: dict, prefix: str = "  ", include_artist: bool = True) -> str:
+        c = t["colors"]
+        marks = []
+        if t["id"] == active_id:
+            marks.append("✓")
+        if t["id"] in fav_set:
+            marks.append("★")
+        badge = (" " + "".join(marks)) if marks else ""
+        label = f"{t['name']}{badge}"
+        tail = f"{c['background']} {t['artist']}" if include_artist else f"{c['background']} {t['mode']}"
+        row = f"{prefix}{primary_swatch(c)} {label}  {DIM}{tail}{RST}"
+        return f"{t['id']}\t{row}"
+
+    if artist_filter:
+        grp = [t for t in themes if t["collection"] == artist_filter]
+        lines = [f"__back__\t{DIM}‹  All Artists{RST}"]
+        for t in grp:
+            lines.append(fmt_row(t, prefix="", include_artist=False))
+        return lines
+
+    lines: list[str] = []
+    lines.append(f"__reset__\t{DIM}↺{RST}  Reset to Default Theme")
+    if has_tab_targets and active_id and active_id in by_id:
+        cur_t = by_id[active_id]
+        lines.append(
+            f"__apply_tab__\t{primary_swatch(cur_t['colors'])} Apply {cur_t['name']} to whole tab"
+        )
+
+    fav_themes = [
+        by_id[fid]
+        for fid in fav_list
+        if fid in by_id and (mode_filter == "all" or by_id[fid]["mode"] == mode_filter)
+    ]
+    if fav_themes:
+        lines.append(f"__hdr__:fav\t{BOLD}{DIM}── Favorites ({len(fav_themes)}) ──{RST}")
+        for t in fav_themes:
+            lines.append(fmt_row(t))
+
+    recent_themes = [
+        by_id[rid]
+        for rid in recents
+        if rid in by_id and rid not in fav_set and (mode_filter == "all" or by_id[rid]["mode"] == mode_filter)
+    ][:4]
+    if recent_themes:
+        lines.append(f"__hdr__:recent\t{BOLD}{DIM}── Recent ──{RST}")
+        for t in recent_themes:
+            lines.append(fmt_row(t))
+
+    for artist, coll, ts in group_by_artist(themes):
+        lines.append(f"__artist__:{coll}\t{BOLD}{DIM}── {artist} ({len(ts)}) ──{RST}")
+        for t in ts:
+            lines.append(fmt_row(t))
+
+    return lines
+
+
+def apply_rex_scope(scope: str, theme_arg: str) -> int:
+    rex = find_rex()
+    if not rex:
+        sys.stderr.write("rex CLI not found.\n")
+        return 1
+    action = {"pane": "gallery_zero_pane", "tab": "gallery_zero_tab", "session": "gallery_zero_session"}[scope]
+    cmd = [rex, "do", action, f"theme={theme_arg}"]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stderr or proc.stdout or f"rex do {action} failed\n")
+        return proc.returncode
+    return 0
+
+
+def import_into_rex(all_themes: list[dict]) -> int:
+    rex = find_rex()
+    if not rex:
+        sys.stderr.write("rex CLI not found.\n")
+        return 1
+    if not all_themes:
+        sys.stderr.write("No Gallery Zero themes found to import.\n")
+        return 1
+
+    clients_out = subprocess.check_output([rex, "client", "ls", "--json"], text=True)
+    clients = json.loads(clients_out).get("clients", [])
+    app_clients = [c for c in clients if c.get("info", {}).get("kind") == "app"]
+    if not app_clients:
+        sys.stderr.write("No connected Rex app client found.\n")
+        return 1
+    client_id = app_clients[0]["client_id"]
+
+    dark_before = ""
+    light_before = ""
+    if sys.platform == "darwin":
+        dark_before = subprocess.run(
+            ["defaults", "read", "com.superlogical.rex", "Workspace.darkThemeID"],
+            capture_output=True, text=True,
+        ).stdout.strip()
+        light_before = subprocess.run(
+            ["defaults", "read", "com.superlogical.rex", "Workspace.lightThemeID"],
+            capture_output=True, text=True,
+        ).stdout.strip()
+
+    print(f"Importing {len(all_themes)} Gallery Zero themes into Rex ({app_clients[0]['info'].get('label', client_id)})...")
+    with tempfile.TemporaryDirectory(prefix="gallery-zero-rex-") as tmp:
+        tmp_dir = Path(tmp)
+        for idx, theme in enumerate(all_themes, 1):
+            fname = "".join(ch for ch in theme["title"] if ch not in GHOSTTY_UNSAFE)
+            fpath = tmp_dir / fname
+            fpath.write_text(render_ghostty_theme(theme), encoding="utf-8")
+            res = subprocess.run(
+                [rex, "do", "-C", client_id, "client.theme.import", f"path={fpath}"],
+                capture_output=True, text=True,
+            )
+            if res.returncode != 0:
+                msg = (res.stderr or res.stdout).strip()
+                sys.stderr.write(f"\nStopped at {fname}: {msg}\n")
+                if "Remote Control" in msg:
+                    sys.stderr.write("Tip: Turn on Remote Control in Rex -> Settings -> General, then re-run `g0 --import-rex`.\n")
+                return res.returncode
+            print(f"  [{idx:2d}/{len(all_themes)}] {fname}")
+
+    if dark_before:
+        subprocess.run([rex, "do", "-C", client_id, "client.setting.themes.dark.palette", f"value={dark_before}"], capture_output=True)
+    if light_before:
+        subprocess.run([rex, "do", "-C", client_id, "client.setting.themes.light.palette", f"value={light_before}"], capture_output=True)
+    print(f"Done! All {len(all_themes)} Gallery Zero themes are now in Rex -> Settings -> Themes.")
+    return 0
+
+
+def find_match(themes: list[dict], query: str) -> dict | None:
+    q = query.strip().lower()
+    for t in themes:
+        if q in (t["id"].lower(), t["slug"].lower(), t["name"].lower(), t["title"].lower()):
+            return t
+    for t in themes:
+        hay = f"{t['title']} {t['collection']} {t['slug']} {t['mode']}".lower()
+        if q in hay:
+            return t
+    return None
+
+
+def resolve_local_tty() -> str:
+    try:
+        return os.ttyname(sys.stdout.fileno())
+    except OSError:
+        return "/dev/tty"
+
+
+def run_interactive_picker(
+    all_themes: list[dict],
+    themes_dir: Path,
+    scope: str,
+    target_pairs: list[tuple[str, str]],
+    tab_pairs: list[tuple[str, str]],
+    initial_mode: str = "all",
+    initial_query: str = "",
+    floating: bool = False,
+) -> tuple[str | None, str]:
+    fzf = find_fzf()
+    if not fzf:
+        sys.stderr.write("fzf not found (install fzf for the interactive picker, or pass a theme name: g0 rothko).\n")
+        return None, scope
+
+    py = sys.executable or "/usr/bin/python3"
+    script = os.path.abspath(__file__)
+    self_cmd = f"{shlex.quote(py)} {shlex.quote(script)} --themes-dir {shlex.quote(str(themes_dir))}"
+
+    initial_state = load_state()
+    primary_bid = target_pairs[0][0] if target_pairs else ""
+    active_id = initial_state.get("panes", {}).get(primary_bid) if primary_bid else None
+    has_tab = len(tab_pairs) > 1 or (scope == "pane" and len(tab_pairs) >= 1 and bool(active_id))
+
+    mode = initial_mode
+    artist_filter = ""
+    query = initial_query
+
+    while True:
+        rows = build_fzf_rows(
+            all_themes,
+            mode_filter=mode,
+            artist_filter=artist_filter,
+            active_id=active_id,
+            has_tab_targets=has_tab,
+        )
+
+        active_flag = f" --active-id {shlex.quote(active_id)}" if active_id else ""
+        tab_flag = " --has-tab" if has_tab else ""
+        art_flag = f" --artist {shlex.quote(artist_filter)}" if artist_filter else ""
+
+        def reload_cmd(m: str) -> str:
+            return f"{self_cmd} --list-rows --mode {m}{art_flag}{active_flag}{tab_flag}"
+
+        preview_cmd = f"{self_cmd} --preview {{1}}{active_flag}"
+        star_cmd = f"{self_cmd} --toggle-fav {{1}}"
+
+        scope_label = {"pane": "Pane", "tab": "Tab", "session": "Session"}.get(scope, "Pane")
+        mode_tag = "" if mode == "all" else f" [{mode}]"
+        prompt = f"{artist_filter.title() if artist_filter else scope_label}{mode_tag} > "
+        footer = "↵ apply · ^d dark · ^l light · ^a all · ^s fav · ^t tab · ^r rnd · esc cancel"
+
+        cmd = [
+            fzf,
+            "--ansi",
+            "--delimiter=\t",
+            "--with-nth=2..",
+            f"--prompt={prompt}",
+            "--layout=reverse",
+            "--info=inline-right",
+            "--expect=ctrl-t,ctrl-r",
+            "--header-first",
+            f"--footer={footer}",
+            "--bind", f"ctrl-d:reload({reload_cmd('dark')})+change-prompt({scope_label} [dark] > )",
+            "--bind", f"ctrl-l:reload({reload_cmd('light')})+change-prompt({scope_label} [light] > )",
+            "--bind", f"ctrl-a:reload({reload_cmd('all')})+change-prompt({scope_label} > )",
+            "--bind", f"ctrl-s:execute-silent({star_cmd})+reload({reload_cmd(mode)})",
+            "--preview", preview_cmd,
+            "--preview-window=right:36%:wrap",
+        ]
+        if floating:
+            cmd += ["--height=100%", "--margin=0,1", "--border=none"]
+        else:
+            cmd += ["--height=55%", "--min-height=15", "--border=rounded"]
+
+        if query:
+            cmd += ["--query", query]
+            query = ""
+
+        proc = subprocess.run(cmd, input="\n".join(rows), text=True, stdout=subprocess.PIPE)
+        if proc.returncode != 0 or not proc.stdout:
+            return None, scope
+
+        out_lines = proc.stdout.splitlines()
+        key = out_lines[0] if len(out_lines) >= 1 else ""
+        selected_line = out_lines[1] if len(out_lines) >= 2 else ""
+        picked = selected_line.split("\t", 1)[0] if selected_line else ""
+
+        if key == "ctrl-r":
+            pool = [t for t in all_themes if mode == "all" or t["mode"] == mode]
+            if pool:
+                return random.choice(pool)["id"], scope
+            continue
+
+        if key == "ctrl-t":
+            if picked and not picked.startswith("__"):
+                return picked, "tab"
+            if active_id:
+                return active_id, "tab"
+            continue
+
+        if picked == "__back__":
+            artist_filter = ""
+            continue
+        if picked.startswith("__hdr__:"):
+            continue
+        if picked.startswith("__artist__:"):
+            artist_filter = picked.split(":", 1)[1]
+            continue
+        if picked == "__apply_tab__":
+            if active_id:
+                return active_id, "tab"
+            continue
+        if picked == "__reset__":
+            return "__reset__", scope
+        if picked:
+            return picked, scope
+
+        return None, scope
+
+
+def parse_pairs(blocks_csv: str, ttys_csv: str) -> list[tuple[str, str]]:
+    blocks = [b.strip() for b in blocks_csv.split(",") if b.strip()] if blocks_csv else []
+    ttys = [t.strip() for t in ttys_csv.split(",") if t.strip()] if ttys_csv else []
+    pairs: list[tuple[str, str]] = []
+    for idx in range(max(len(blocks), len(ttys))):
+        b = blocks[idx] if idx < len(blocks) else ""
+        t = ttys[idx] if idx < len(ttys) else ""
+        if t:
+            pairs.append((b, t))
+    return pairs
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Compact per-instance Gallery Zero theme switcher")
+    parser.add_argument("query", nargs="*", help="Theme name, slug, artist, or 'reset'")
+    parser.add_argument("--tab", action="store_true", help="Apply to all panes in the current Rex tab")
+    parser.add_argument("--session", action="store_true", help="Apply to all panes in the current Rex session")
+    parser.add_argument("--random", "-r", action="store_true", help="Pick a random Gallery Zero theme")
+    parser.add_argument("--dark", action="store_true", help="Filter to dark themes")
+    parser.add_argument("--light", action="store_true", help="Filter to light themes")
+    parser.add_argument("--current", action="store_true", help="Print the active theme for this pane")
+    parser.add_argument("--reset", action="store_true", help="Reset to Rex's default theme")
+    parser.add_argument("--list", "-l", action="store_true", help="List themes grouped by artist with primary swatches")
+    parser.add_argument("--import-rex", action="store_true", help="Import themes into Rex.app Settings > Themes")
+    parser.add_argument("--themes-dir", default="", help=argparse.SUPPRESS)
+
+    # Internal flags used by Rex floating layer & fzf bindings
+    parser.add_argument("--float", dest="floating", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--scope", choices=["pane", "tab", "session"], default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--target-blocks", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--target-ttys", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--tab-blocks", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--tab-ttys", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--preview", metavar="ID", help=argparse.SUPPRESS)
+    parser.add_argument("--list-rows", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--mode", choices=["all", "dark", "light"], default="all", help=argparse.SUPPRESS)
+    parser.add_argument("--artist", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--active-id", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--has-tab", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--toggle-fav", metavar="ID", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+
+    if args.toggle_fav is not None:
+        toggle_favorite(args.toggle_fav)
+        return 0
+
+    themes_dir = resolve_themes_dir(args.themes_dir)
+
+    if args.preview is not None:
+        if args.preview == "__reset__":
+            print(f"\n  {DIM}Reset to Rex's default theme{RST}\n")
+            return 0
+        if args.preview == "__back__":
+            print(f"\n  {DIM}Return to all artists{RST}\n")
+            return 0
+        if args.preview == "__apply_tab__":
+            cur = load_single_theme(themes_dir, args.active_id) if args.active_id else None
+            if cur:
+                print(f"\n  {BOLD}Apply to whole tab{RST}\n")
+                print(render_preview(cur, is_active=True))
+            return 0
+        if args.preview.startswith("__hdr__:"):
+            print(f"\n  {DIM}Select a theme below{RST}\n")
+            return 0
+        if args.preview.startswith("__artist__:"):
+            coll = args.preview.split(":", 1)[1]
+            path = themes_dir / f"{coll}.json"
+            if path.is_file():
+                with open(path, "r", encoding="utf-8") as fh:
+                    doc = json.load(fh)
+                artist = doc.get("artist", coll)
+                grp = [
+                    {
+                        "id": f"{coll}/{e['slug']}",
+                        "artist": artist,
+                        "name": e["name"],
+                        "colors": e["colors"],
+                    }
+                    for e in sorted(doc.get("themes", []), key=lambda x: x["name"])
+                ]
+                favs = set(load_state().get("favorites", []))
+                print(render_artist_preview(artist, grp, args.active_id or None, favs))
+            return 0
+        match = load_single_theme(themes_dir, args.preview)
+        if match:
+            favs = set(load_state().get("favorites", []))
+            print(render_preview(match, is_active=(match["id"] == args.active_id), is_fav=(match["id"] in favs)))
+        return 0
+
+    all_themes = load_themes(themes_dir)
+
+    if args.import_rex:
+        return import_into_rex(all_themes)
+
+    if args.list_rows:
+        rows = build_fzf_rows(
+            all_themes,
+            mode_filter=args.mode,
+            artist_filter=args.artist,
+            active_id=args.active_id or None,
+            has_tab_targets=args.has_tab,
+        )
+        print("\n".join(rows))
+        return 0
+
+    if not all_themes and not args.reset and not args.current:
+        sys.stderr.write(f"No Gallery Zero themes found in {themes_dir}.\n")
+        return 1
+
+    mode = "dark" if (args.dark and not args.light) else ("light" if (args.light and not args.dark) else "all")
+    themes = [t for t in all_themes if mode == "all" or t["mode"] == mode]
+
+    if args.current:
+        bid = os.environ.get("REX_BLOCK", "")
+        state = load_state()
+        cur_id = state.get("panes", {}).get(bid)
+        if not cur_id:
+            print("Default Rex theme")
+            return 0
+        cur = next((t for t in all_themes if t["id"] == cur_id), None)
+        if cur:
+            print(f"{primary_swatch(cur['colors'])} {cur['title']} ({cur['mode']}, {cur['colors']['background']})")
+        else:
+            print(cur_id)
+        return 0
+
+    if args.list:
+        bid = os.environ.get("REX_BLOCK", "")
+        state = load_state()
+        active_id = state.get("panes", {}).get(bid)
+        favs = set(state.get("favorites", []))
+        for artist, _, ts in group_by_artist(themes):
+            print(f"\n{BOLD}{artist}{RST} {DIM}({len(ts)}){RST}")
+            for t in ts:
+                c = t["colors"]
+                mark = "✓" if t["id"] == active_id else ("★" if t["id"] in favs else " ")
+                print(f"  {primary_swatch(c)} {mark} {t['name']:<30s} {DIM}{c['background']}  {t['mode']}{RST}")
+        return 0
+
+    scope = args.scope or ("session" if args.session else ("tab" if args.tab else "pane"))
+    target_pairs = parse_pairs(args.target_blocks, args.target_ttys)
+    tab_pairs = parse_pairs(args.tab_blocks, args.tab_ttys)
+
+    if not target_pairs:
+        cur_bid = os.environ.get("REX_BLOCK", "")
+        target_pairs = [(cur_bid, resolve_local_tty())]
+
+    query_str = " ".join(args.query).strip()
+
+    if args.reset or query_str.lower() in ("reset", "default"):
+        if scope == "pane" and not args.floating:
+            write_ttys([t for _, t in target_pairs], RESET_SEQ)
+            record_applied([b for b, _ in target_pairs], None)
+        else:
+            rc = apply_rex_scope(scope, "reset")
+            if rc != 0:
+                return rc
+        if not args.floating:
+            print(f"Reset {scope} to default Rex theme.")
+        return 0
+
+    chosen_id: str | None = None
+    final_scope = scope
+
+    if args.random:
+        if not themes:
+            sys.stderr.write("No matching themes available.\n")
+            return 1
+        chosen_id = random.choice(themes)["id"]
+    elif query_str and not args.floating:
+        match = find_match(themes, query_str)
+        if match:
+            chosen_id = match["id"]
+        else:
+            chosen_id, final_scope = run_interactive_picker(
+                all_themes, themes_dir, scope, target_pairs, tab_pairs,
+                initial_mode=mode, initial_query=query_str, floating=False,
+            )
+    else:
+        chosen_id, final_scope = run_interactive_picker(
+            all_themes, themes_dir, scope, target_pairs, tab_pairs,
+            initial_mode=mode, initial_query=query_str, floating=args.floating,
+        )
+
+    if not chosen_id:
+        return 0
+
+    if chosen_id == "__reset__":
+        if final_scope == "pane" or args.floating:
+            pairs = tab_pairs if (final_scope == "tab" and tab_pairs) else target_pairs
+            write_ttys([t for _, t in pairs], RESET_SEQ)
+            record_applied([b for b, _ in pairs], None)
+        else:
+            return apply_rex_scope(final_scope, "reset")
+        if not args.floating:
+            print(f"Reset {final_scope} to default Rex theme.")
+        return 0
+
+    chosen = next((t for t in all_themes if t["id"] == chosen_id), None)
+    if not chosen:
+        return 1
+
+    if args.floating:
+        pairs = tab_pairs if (final_scope == "tab" and tab_pairs) else target_pairs
+        write_ttys([t for _, t in pairs], osc_sequence(chosen["colors"]))
+        record_applied([b for b, _ in pairs], chosen["id"])
+        return 0
+
+    if final_scope == "pane":
+        write_ttys([t for _, t in target_pairs], osc_sequence(chosen["colors"]))
+        record_applied([b for b, _ in target_pairs], chosen["id"])
+    else:
+        rc = apply_rex_scope(final_scope, chosen["id"])
+        if rc != 0:
+            return rc
+
+    print(f"Applied {chosen['title']} ({chosen['mode']}) to {final_scope}.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
