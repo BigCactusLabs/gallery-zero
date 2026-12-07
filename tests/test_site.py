@@ -7,7 +7,8 @@ from pathlib import Path
 
 from tools import ports
 from tools.build_site import (
-    FRAMES, INSTALL_CMD, OG_NAME, OG_SIZE, ZIP_NAME, all_zip, build, install_cmd, load, port_file, room_zip,
+    FRAMES, INSTALL_CMD, OG_NAME, OG_SIZE, SITE_URL, ZIP_NAME,
+    all_zip, build, install_cmd, load, port_file, room_zip, work_ground,
 )
 
 
@@ -22,6 +23,13 @@ class SiteTest(unittest.TestCase):
             page = (out / "index.html").read_text(encoding="utf-8")
             self.assertEqual(page.count('<article class="work'), len(works))
             self.assertEqual(page.count('<article class="work feature"'), len(collections))
+            n_light = sum(1 for w in works if work_ground(w) == "light")
+            n_dark = len(works) - n_light
+            self.assertEqual(page.count('data-ground="light"'), n_light + 1)  # works + filter button
+            self.assertEqual(page.count('data-ground="dark"'), n_dark + 1)
+            self.assertIn(f"Dark <span>{n_dark}</span>", page)
+            self.assertIn(f"Light <span>{n_light}</span>", page)
+            self.assertIn("new URLSearchParams(location.search).get('ground')", page)
             for w in works:
                 self.assertTrue((out / w["file"]).is_file(), w["file"])
                 self.assertTrue(w["text"], w["name"])
@@ -29,6 +37,7 @@ class SiteTest(unittest.TestCase):
                 self.assertEqual(len(zf.namelist()), len(works))
             for c in collections:
                 self.assertIn(f'href="{room_zip(c["slug"])}"', page)
+                self.assertIn(f'href="{c["slug"]}/"', page)
                 with zipfile.ZipFile(out / room_zip(c["slug"])) as zf:
                     self.assertEqual(sorted(zf.namelist()), sorted(f"gallery-zero/{w['file']}" for w in c["works"]))
             og = (out / OG_NAME).read_bytes()
@@ -62,6 +71,28 @@ class SiteTest(unittest.TestCase):
                         self.assertEqual(len(zf.namelist()), len(c["works"]))
                     for w in c["works"]:
                         self.assertTrue((out / port_file(w, c["slug"], port.app)).is_file())
+
+            # Dedicated per-collection share pages and sitemap.
+            sitemap = (out / "sitemap.xml").read_text(encoding="utf-8")
+            self.assertIn(f"<loc>{SITE_URL}</loc>", sitemap)
+            robots = (out / "robots.txt").read_text(encoding="utf-8")
+            self.assertIn(f"Sitemap: {SITE_URL}sitemap.xml", robots)
+            for c in collections:
+                slug = c["slug"]
+                room_url = f"{SITE_URL}{slug}/"
+                self.assertIn(f"<loc>{room_url}</loc>", sitemap)
+                room_page = (out / slug / "index.html").read_text(encoding="utf-8")
+                self.assertEqual(room_page.count('<article class="work'), len(c["works"]))
+                self.assertEqual(room_page.count('<article class="work feature"'), 1)
+                self.assertIn(f'<link rel="canonical" href="{room_url}">', room_page)
+                self.assertIn(f'<meta property="og:url" content="{room_url}">', room_page)
+                self.assertIn(f'<meta name="twitter:title" content="{html.escape(c["artist"])} Collection · Gallery Zero">', room_page)
+                self.assertIn(f'href="../{room_zip(slug)}"', room_page)
+                self.assertIn(f'data-copy="{room_url}"', room_page)
+                self.assertIn(html.escape(install_cmd("terminal", slug)), room_page)
+                self.assertIn(html.escape(install_cmd("ghostty", slug)), room_page.replace("\\/", "/"))
+                self.assertEqual(room_page.count('name="terminal"'), 2 + len(ports.PORTS))
+                self.assertIn('aria-current="page"', room_page)
 
 
 if __name__ == "__main__":

@@ -243,63 +243,42 @@ TERMINAL_PORT_ALIAS = {"rex": "ghostty"}
 TERMINAL_LABELS = {"terminal": "Terminal"} | {port.app: port.label for port in ports.PORTS} | {"rex": "Rex"}
 
 
-def install_cmd(app: str) -> str:
-    return INSTALL_CMD if app == "terminal" else f"{INSTALL_CMD} -s -- --terminal {app}"
+def install_cmd(app: str, collection: str | None = None) -> str:
+    if app == "terminal":
+        return INSTALL_CMD if not collection else f"{INSTALL_CMD} -s -- {collection}"
+    tail = f" {collection}" if collection else ""
+    return f"{INSTALL_CMD} -s -- --terminal {app}{tail}"
 
 
-def cli_label(app: str) -> str:
+def cli_label(app: str, collection: str | None = None) -> str:
+    if collection:
+        where = "Terminal" if app == "terminal" else "your shell"
+        return f"Or install this collection from {where}:"
     if app == "terminal":
         return "Or install from Terminal (add <code>-s -- rothko demuth</code> for specific packs):"
     return "Or install from your shell (add <code>rothko demuth</code> for specific packs):"
 
 
-# The share card is the repository's social preview too (GitHub: Settings > General >
-# Social preview). Its source is a render of the lobby's own terminal windows.
-OG_SOURCE = ROOT / ".github" / "social-preview.png"
-OG_SIZE = (2560, 1280)
+def work_ground(work: dict) -> str:
+    return "light" if ports.is_light(work["colors"]["background"]) else "dark"
 
 
-def render(collections: list[dict]) -> str:
-    total = sum(len(c["works"]) for c in collections)
-    featured = featured_works(collections)
-    hero_data = json.dumps([
-        {"vars": {f"--{k.replace('_', '-')}": w["colors"][k] for k in ANSI + EXTRA},
-         "placard": w["placard"], "file": href(w["file"]), "name": w["name"], "profile": w["profile"], "dir": "~/" + c}
-        for w, c in zip(featured, COLLECTIONS)
-    ], ensure_ascii=False)
-    nav = "".join(f'<a href="#{c["slug"]}">{html.escape(c["artist"])}</a>' for c in collections)
-    rooms = []
-    for c, pick in zip(collections, featured, strict=True):
-        # The featured work hangs first, full width; the rest keep README order.
-        cards = []
-        for w in [pick] + [w for w in c["works"] if w is not pick]:
-            wid = f'{c["slug"]}-{w["slug"]}'
-            name = html.escape(w["name"])
-            cards.append(
-                f'<article class="work{" feature" if w is pick else ""}" id="{wid}">'
-                f'{window(w, c["slug"])}'
-                f'<div class="caption"><div class="label"><h3><a href="#{wid}">{name}</a></h3>'
-                f'<a class="dl" href="{href(w["file"])}" data-file="{href(w["file"])}" data-name="{html.escape(w["profile"])}" download>'
-                f'Download<span class="vh"> {name}</span></a></div>'
-                f'<p>{inline_md(w["text"])}</p></div></article>'
-            )
-        intro = "".join(f"<p>{inline_md(p)}</p>" for p in c["intro"])
-        artist = html.escape(c["artist"])
-        rooms.append(
-            f'<section class="room" id="{c["slug"]}" aria-labelledby="{c["slug"]}-h">'
-            f'<header class="wall"><h2 id="{c["slug"]}-h">{artist}</h2>'
-            f'<p class="lede">{inline_md(c["lede"])}</p>{intro}'
-            f'<p class="links"><a class="dl" href="{room_zip(c["slug"])}" data-room="{c["slug"]}" download>Download all {len(c["works"])}'
-            f'<span class="vh"> {artist} themes</span></a>'
-            f'<a class="src" href="{REPO_URL}/tree/main/{c["slug"]}">Collection notes on GitHub</a></p></header>'
-            f'<div class="works">{"".join(cards)}</div></section>'
-        )
-    first = featured[0]
-    easel = hang(FRAMES)
-    labels = list(TERMINAL_LABELS.values())
-    description = (f"{total} color themes for macOS {', '.join(labels[:-1])} and {labels[-1]}, after paintings by "
-                   "Mark Rothko, Olga de Amaral, George Condo, Claude Monet, Atsuko Tanaka, Bridget Riley, "
-                   "Agnes Pelton and Charles Demuth.")
+def favicon_for(colors: dict) -> str:
+    return quote(
+        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'>"
+        f"<rect width='32' height='32' rx='7' fill='{colors['background']}'/>"
+        f"<rect x='6' y='6' width='20' height='6' rx='1.5' fill='{colors['red']}'/>"
+        f"<rect x='6' y='14' width='20' height='5' rx='1.5' fill='{colors['black']}'/>"
+        f"<rect x='6' y='21' width='20' height='5' rx='1.5' fill='{colors['blue']}'/></svg>"
+    )
+
+
+def strip_md(text: str) -> str:
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    return re.sub(r"[`*]", "", text)
+
+
+def terminals_payload(collection: str | None = None) -> dict[str, dict[str, str]]:
     terminals = {}
     for app, label in TERMINAL_LABELS.items():
         dl_app = TERMINAL_PORT_ALIAS.get(app, app)
@@ -310,22 +289,133 @@ def render(collections: list[dict]) -> str:
             "ext": port.extension if port else ".terminal",
             "unsafe": port.unsafe if port else "",
             "help": INSTALL_HELP[app],
-            "cliLabel": cli_label(app),
-            "cmd": install_cmd(app),
+            "cliLabel": cli_label(app, collection),
+            "cmd": install_cmd(app, collection),
         }
-    pills = "".join(
+    return terminals
+
+
+def terminal_pills() -> str:
+    return "".join(
         f'<label><input type="radio" name="terminal" value="{app}"{" checked" if i == 0 else ""}>'
         f'<span>{html.escape(label)}</span></label>'
         for i, (app, label) in enumerate(TERMINAL_LABELS.items())
     )
+
+
+def work_card(c: dict, w: dict, is_pick: bool, prefix: str = "") -> str:
+    wid = f'{c["slug"]}-{w["slug"]}'
+    name = html.escape(w["name"])
+    ground = work_ground(w)
+    rel = f"{prefix}{href(w['file'])}"
+    return (
+        f'<article class="work{" feature" if is_pick else ""}" id="{wid}" data-ground="{ground}">'
+        f'{window(w, c["slug"])}'
+        f'<div class="caption"><div class="label"><h3><a href="#{wid}">{name}</a></h3>'
+        f'<a class="dl" href="{rel}" data-file="{rel}" data-name="{html.escape(w["profile"])}" download>'
+        f'Download<span class="vh"> {name}</span></a></div>'
+        f'<p>{inline_md(w["text"])}</p></div></article>'
+    )
+
+
+# The share card is the repository's social preview too (GitHub: Settings > General >
+# Social preview). Its source is a render of the lobby's own terminal windows.
+OG_SOURCE = ROOT / ".github" / "social-preview.png"
+OG_SIZE = (2560, 1280)
+
+
+def render(collections: list[dict]) -> str:
+    total = sum(len(c["works"]) for c in collections)
+    dark_total = sum(1 for c in collections for w in c["works"] if work_ground(w) == "dark")
+    light_total = total - dark_total
+    featured = featured_works(collections)
+    hero_data = json.dumps([
+        {"vars": {f"--{k.replace('_', '-')}": w["colors"][k] for k in ANSI + EXTRA},
+         "placard": w["placard"], "file": href(w["file"]), "name": w["name"], "profile": w["profile"], "dir": "~/" + c}
+        for w, c in zip(featured, COLLECTIONS)
+    ], ensure_ascii=False)
+    nav = "".join(f'<a href="#{c["slug"]}" data-room="{c["slug"]}">{html.escape(c["artist"])}</a>' for c in collections)
+    rooms = []
+    for c, pick in zip(collections, featured, strict=True):
+        # The featured work hangs first, full width; the rest keep README order.
+        ordered = [pick] + [w for w in c["works"] if w is not pick]
+        cards = [work_card(c, w, w is pick) for w in ordered]
+        n_light = sum(1 for w in ordered if work_ground(w) == "light")
+        n_dark = len(ordered) - n_light
+        intro = "".join(f"<p>{inline_md(p)}</p>" for p in c["intro"])
+        artist = html.escape(c["artist"])
+        rooms.append(
+            f'<section class="room" id="{c["slug"]}" data-light="{n_light}" data-dark="{n_dark}" aria-labelledby="{c["slug"]}-h">'
+            f'<header class="wall"><h2 id="{c["slug"]}-h">{artist}</h2>'
+            f'<p class="lede">{inline_md(c["lede"])}</p>{intro}'
+            f'<p class="links"><a class="dl" href="{room_zip(c["slug"])}" data-room="{c["slug"]}" download>Download all {len(c["works"])}'
+            f'<span class="vh"> {artist} themes</span></a>'
+            f'<a class="src" href="{c["slug"]}/">Room page</a>'
+            f'<a class="src" href="{REPO_URL}/tree/main/{c["slug"]}">Collection notes on GitHub</a></p></header>'
+            f'<div class="works">{"".join(cards)}</div></section>'
+        )
+    first = featured[0]
+    easel = hang(FRAMES)
+    labels = list(TERMINAL_LABELS.values())
+    description = (f"{total} color themes for macOS {', '.join(labels[:-1])} and {labels[-1]}, after paintings by "
+                   "Mark Rothko, Olga de Amaral, George Condo, Claude Monet, Atsuko Tanaka, Bridget Riley, "
+                   "Agnes Pelton and Charles Demuth.")
+    terminals = terminals_payload()
+    pills = terminal_pills()
     return TEMPLATE.format(
-        description=html.escape(description), site=SITE_URL, repo=REPO_URL, zip=ZIP_NAME, total=total,
+        base_css=BASE_CSS, swatch_js=SWATCH_JS,
+        description=html.escape(description), site=SITE_URL, repo=REPO_URL, zip=ZIP_NAME,
+        total=total, dark_total=dark_total, light_total=light_total,
         install_cmd=html.escape(INSTALL_CMD), install_help=INSTALL_HELP["terminal"], cli_label=cli_label("terminal"),
         pills=pills, terminals=json.dumps(terminals, ensure_ascii=False).replace("</", "<\\/"),
         nav=nav, rooms="".join(rooms), hero=window(first, COLLECTIONS[0], "hero-term"),
         hero_name=html.escape(first["placard"]), hero_file=href(first["file"]), hero_data=hero_data,
         favicon=FAVICON, og=OG_NAME, og_w=OG_SIZE[0], og_h=OG_SIZE[1],
         frame_count=len(FRAMES), ogee_source=OGEE_SOURCE, bourdon_source=BOURDON_SOURCE, **easel,
+    )
+
+
+def render_room(collection: dict, collections: list[dict], pick: dict) -> str:
+    slug = collection["slug"]
+    artist = html.escape(collection["artist"])
+    count = len(collection["works"])
+    ordered = [pick] + [w for w in collection["works"] if w is not pick]
+    cards = "".join(work_card(collection, w, w is pick, prefix="../") for w in ordered)
+    intro = "".join(f"<p>{inline_md(p)}</p>" for p in collection["intro"])
+    labels = list(TERMINAL_LABELS.values())
+    lede_plain = strip_md(collection["lede"])
+    description = (f"{lede_plain} {count} free color themes for macOS {', '.join(labels[:-1])} and {labels[-1]}.")
+    room_url = f"{SITE_URL}{slug}/"
+    nav = "".join(
+        f'<a href="../{c["slug"]}/"{" aria-current=\"page\"" if c["slug"] == slug else ""}>{html.escape(c["artist"])}</a>'
+        for c in collections
+    )
+    terminals = terminals_payload(slug)
+    cmd = install_cmd("terminal", slug)
+    return ROOM_TEMPLATE.format(
+        base_css=BASE_CSS, swatch_js=SWATCH_JS,
+        artist=artist, slug=slug, count=count,
+        title=f"{artist} Collection · Gallery Zero",
+        description=html.escape(description),
+        site=SITE_URL, room_url=room_url, repo=REPO_URL,
+        zip=f"../{room_zip(slug)}",
+        install_cmd=html.escape(cmd), install_help=INSTALL_HELP["terminal"],
+        cli_label=cli_label("terminal", slug),
+        pills=terminal_pills(),
+        terminals=json.dumps(terminals, ensure_ascii=False).replace("</", "<\\/"),
+        nav=nav, lede=inline_md(collection["lede"]), intro=intro, cards=cards,
+        favicon=favicon_for(pick["colors"]), og=OG_NAME, og_w=OG_SIZE[0], og_h=OG_SIZE[1],
+        ogee_source=OGEE_SOURCE, bourdon_source=BOURDON_SOURCE,
+    )
+
+
+def render_sitemap(collections: list[dict]) -> str:
+    urls = [SITE_URL] + [f"{SITE_URL}{c['slug']}/" for c in collections]
+    items = "".join(f"  <url><loc>{html.escape(u)}</loc></url>\n" for u in urls)
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+        f"{items}</urlset>\n"
     )
 
 
@@ -337,30 +427,9 @@ FAVICON = quote(
     "<rect x='6' y='21' width='20' height='5' rx='1.5' fill='#a77971'/></svg>"
 )
 
-TEMPLATE = """<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Gallery Zero · Terminal color themes after eight painters</title>
-<meta name="description" content="{description}">
-<link rel="canonical" href="{site}">
-<meta property="og:type" content="website">
-<meta property="og:title" content="Gallery Zero">
-<meta property="og:description" content="{description}">
-<meta property="og:url" content="{site}">
-<meta property="og:image" content="{site}{og}">
-<meta property="og:image:width" content="{og_w}">
-<meta property="og:image:height" content="{og_h}">
-<meta property="og:image:alt" content="Gallery Zero: eight terminal windows, each in a theme after a different painter, stacked beside the title.">
-<meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="Gallery Zero">
-<meta name="twitter:description" content="{description}">
-<meta name="twitter:image" content="{site}{og}">
-<meta name="twitter:image:alt" content="Gallery Zero: eight terminal windows, each in a theme after a different painter, stacked beside the title.">
-<meta name="color-scheme" content="light dark">
-<link rel="icon" href="data:image/svg+xml,{favicon}">
-<style>
+ANSI_CSS = "\n".join(f".c-{k.replace('_', '-')} {{ color: var(--{k.replace('_', '-')}); }}" for k in ANSI)
+
+BASE_CSS = f"""
 :root {{
   --wall: #f3f3f2; --ink: #17171a; --muted: #5f5f66; --rule: #dcdcdc; --card: #ffffff;
   --serif: ui-serif, "New York", "Iowan Old Style", Georgia, serif;
@@ -378,6 +447,7 @@ html {{ scroll-behavior: smooth; scroll-padding-top: 64px; }}
 body {{ margin: 0; background: var(--wall); color: var(--ink); font: 16px/1.55 var(--sans);
        -webkit-font-smoothing: antialiased; }}
 a {{ color: inherit; }}
+[hidden] {{ display: none !important; }}
 .vh {{ position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }}
 .shell {{ max-width: 1240px; margin: 0 auto; padding: 0 clamp(20px, 4vw, 48px); }}
 
@@ -385,17 +455,21 @@ a {{ color: inherit; }}
 .lobby > *, .works > * {{ min-width: 0; }}
 .lobby {{ display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: clamp(32px, 5vw, 72px);
           align-items: center; padding: clamp(48px, 9vw, 120px) 0 clamp(40px, 5vw, 72px); }}
+.room-head {{ padding: clamp(40px, 6vw, 76px) 0 clamp(28px, 4vw, 44px); max-width: 68ch; }}
+.room-head .lede {{ font-size: clamp(18px, 1.7vw, 21px); color: var(--ink); margin: 0 0 14px; }}
+.room-head p {{ color: var(--muted); margin: 0 0 14px; }}
 h1 {{ font: 500 clamp(44px, 6.4vw, 84px)/0.98 var(--serif); letter-spacing: -0.025em; margin: 0 0 24px; }}
 .lobby p {{ font-size: clamp(17px, 1.5vw, 19px); color: var(--muted); max-width: 34ch; margin: 0 0 32px; }}
 .actions {{ display: flex; flex-wrap: wrap; gap: 12px; }}
-.btn {{ display: inline-flex; align-items: center; gap: 8px; height: 44px; padding: 0 20px; border-radius: 999px;
-        font-weight: 600; font-size: 15px; text-decoration: none; transition: transform .15s, background-color .15s; }}
+.btn {{ display: inline-flex; align-items: center; gap: 8px; height: 44px; padding: 0 20px; border: 0; border-radius: 999px;
+        background: none; color: var(--ink); font: 600 15px var(--sans); text-decoration: none; cursor: pointer;
+        transition: transform .15s, background-color .15s; }}
 .btn:active {{ transform: scale(.98); }}
 .btn.primary {{ background: var(--ink); color: var(--wall); }}
 .btn.ghost {{ box-shadow: inset 0 0 0 1px var(--rule); }}
 .btn.ghost:hover {{ background: var(--card); }}
 .picker {{ border: 0; padding: 0; margin: -8px 0 24px; min-width: 0; }}
-.picker[hidden] {{ display: none; }}
+.room-head .picker {{ margin: 24px 0 20px; }}
 .picker legend {{ padding: 0; margin-bottom: 8px; font-size: 13px; color: var(--muted); }}
 .pills {{ display: flex; flex-wrap: wrap; gap: 2px; margin-left: -8px; }}
 .pills label {{ position: relative; }}
@@ -405,9 +479,9 @@ h1 {{ font: 500 clamp(44px, 6.4vw, 84px)/0.98 var(--serif); letter-spacing: -0.0
 .pills label:hover span {{ color: var(--ink); background: var(--card); }}
 .pills input:checked + span {{ background: var(--ink); color: var(--wall); }}
 .pills input:focus-visible + span {{ outline: 2px solid var(--ink); outline-offset: 2px; }}
-.lobby .install {{ margin: 24px 0 0; font-size: 14px; max-width: none; }}
+.lobby .install, .room-head .install {{ margin: 20px 0 0; font-size: 14px; max-width: none; color: var(--muted); }}
 .install code {{ font: 13px var(--mono); white-space: nowrap; }}
-.cli {{ margin-top: 16px; max-width: 44ch; }}
+.cli {{ margin-top: 16px; max-width: 48ch; }}
 .cli-label {{ display: block; font-size: 13px; color: var(--muted); margin-bottom: 6px; }}
 .cmd {{ display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border-radius: 10px;
         background: var(--card); box-shadow: inset 0 0 0 1px var(--rule); }}
@@ -417,23 +491,6 @@ h1 {{ font: 500 clamp(44px, 6.4vw, 84px)/0.98 var(--serif); letter-spacing: -0.0
              color: var(--ink); font: 600 12px var(--sans); box-shadow: inset 0 0 0 1px var(--rule);
              cursor: pointer; transition: background-color .15s, color .15s; }}
 .copy-btn:hover {{ background: var(--ink); color: var(--wall); }}
-.easel {{ margin: 0; justify-self: center; width: min(100%, 700px); }}
-.easel figcaption {{ display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-top: 18px; font-size: 14px; color: var(--muted); }}
-.easel figcaption a {{ color: var(--ink); font-weight: 600; text-decoration: none; }}
-.easel figcaption a:hover {{ text-decoration: underline; }}
-.controls {{ display: flex; align-items: center; gap: 4px; margin-right: -6px; }}
-.dots {{ display: flex; align-items: center; }}
-.toggle {{ width: 28px; height: 28px; padding: 0; border: 0; border-radius: 50%; background: none; color: var(--muted);
-           cursor: pointer; display: grid; place-items: center; transition: color .15s, background-color .15s; }}
-.toggle[hidden] {{ display: none; }}
-.toggle:hover {{ color: var(--ink); background: var(--card); }}
-.toggle svg {{ width: 12px; height: 12px; fill: currentColor; }}
-.toggle .play, .toggle[data-state="paused"] .pause {{ display: none; }}
-.toggle[data-state="paused"] .play {{ display: block; }}
-.dots button {{ width: 20px; height: 20px; padding: 0; border: 0; background: none; cursor: pointer; display: grid; place-items: center; }}
-.dots button::after {{ content: ""; width: 7px; height: 7px; border-radius: 50%; background: color-mix(in srgb, var(--muted) 55%, var(--wall)); transition: background-color .3s, transform .3s; }}
-.dots button:hover::after {{ background: var(--muted); }}
-.dots button[aria-current="true"]::after {{ background: var(--ink); transform: scale(1.3); }}
 
 /* Index */
 .index {{ position: sticky; top: 0; z-index: 5; background: color-mix(in srgb, var(--wall) 82%, transparent);
@@ -443,7 +500,17 @@ h1 {{ font: 500 clamp(44px, 6.4vw, 84px)/0.98 var(--serif); letter-spacing: -0.0
 .index a {{ flex: none; padding: 6px 14px; border-radius: 999px; font-size: 14px; font-weight: 500; text-decoration: none;
             color: var(--muted); transition: color .2s, background-color .2s; }}
 .index a:hover {{ color: var(--ink); }}
-.index a[aria-current="true"] {{ color: var(--ink); background: var(--card); box-shadow: 0 0 0 1px var(--rule); }}
+.index a[aria-current="true"], .index a[aria-current="page"] {{ color: var(--ink); background: var(--card); box-shadow: 0 0 0 1px var(--rule); }}
+.index a.back {{ color: var(--ink); font-weight: 600; padding-left: 0; border-radius: 0; margin-right: 8px;
+                 padding-right: 16px; border-right: 1px solid var(--rule); }}
+.ground-filter {{ flex: none; display: inline-flex; align-items: center; gap: 2px; margin-left: auto;
+                  padding-left: 14px; border-left: 1px solid var(--rule); }}
+.ground-filter button {{ border: 0; background: none; color: var(--muted); font: 500 13.5px var(--sans);
+                         padding: 5px 10px; border-radius: 999px; cursor: pointer;
+                         transition: color .15s, background-color .15s; }}
+.ground-filter button:hover {{ color: var(--ink); background: var(--card); }}
+.ground-filter button[aria-pressed="true"] {{ background: var(--ink); color: var(--wall); }}
+.ground-filter button span {{ font-size: 12px; font-variant-numeric: tabular-nums; opacity: .68; margin-left: 2px; }}
 
 /* Rooms */
 .room {{ padding: clamp(56px, 8vw, 104px) 0 0; }}
@@ -490,18 +557,6 @@ code {{ font-family: var(--mono); font-size: .9em; }}
 /* The session's longest line is 43 characters, about 26.4em wide, so the type shrinks before the window clips it. */
 .term pre {{ margin: 0; padding: 14px 16px 16px; font: 12.5px/1.5 var(--mono); white-space: pre; overflow: hidden;
              font-size: min(12.5px, calc((100cqi - 32px) / 26.4)); }}
-/* The easel: a terminal behind frames that take turns. The frames are laid so their
-   openings share a top edge and a width; the terminal fills the opening of the one on show
-   and tucks under its lip, and its type scales with the opening. */
-.gilt {{ position: relative; aspect-ratio: {easel_w} / {easel_h}; }}
-.gilt .frame {{ position: absolute; pointer-events: none; user-select: none; opacity: 0; transition: opacity .7s;
-                filter: drop-shadow(0 1px 1px rgb(0 0 0 / .45)) drop-shadow(0 14px 16px rgb(0 0 0 / .32)); }}
-.hero-term {{ position: absolute; left: {sight_left}; top: {sight_top}; width: {sight_w};
-              border-radius: 0; box-shadow: none; }}
-.term.hero-term {{ transition-property: background-color, color, height; }}
-{frames_css}
-.hero-term .bar {{ display: none; }}
-.hero-term pre {{ height: 100%; padding: 4.2cqi 5cqi 0; font-size: calc(88cqi / 26.4); line-height: 1.46; }}
 .b {{ color: var(--bold); font-weight: 700; }}
 .sel {{ background: var(--selection); }}
 .cursor {{ background: var(--cursor); color: var(--cursor-text); animation: blink 1.1s steps(1) infinite; }}
@@ -514,7 +569,7 @@ code {{ font-family: var(--mono); font-size: .9em; }}
         background: var(--ink); color: var(--wall); font: 500 12px var(--mono); white-space: nowrap; pointer-events: none;
         opacity: 0; transition: opacity .12s; }}
 .tip.on {{ opacity: 1; }}
-{ansi_css}
+{ANSI_CSS}
 
 footer {{ margin-top: clamp(80px, 10vw, 140px); border-top: 1px solid var(--rule); padding: 40px 0 56px; font-size: 14px; color: var(--muted); }}
 footer .shell {{ display: flex; flex-wrap: wrap; justify-content: space-between; gap: 16px; }}
@@ -527,6 +582,108 @@ footer .shell {{ display: flex; flex-wrap: wrap; justify-content: space-between;
   .works .term pre {{ padding: 12px 14px 14px; }}
   .gilt {{ margin: 0 -14px; }}
 }}
+"""
+
+SWATCH_JS = """
+const tip = document.createElement('div');
+tip.className = 'tip'; tip.setAttribute('role', 'status');
+document.body.append(tip);
+let tipTimer;
+const chipOf = e => e.target instanceof Element ? e.target.closest('.chips i') : null;
+function hexOf(chip) {
+  const slot = '--' + chip.dataset.k.replace('_', '-');
+  return getComputedStyle(chip.closest('.term')).getPropertyValue(slot).trim();
+}
+function tipAt(chip, text, ms) {
+  const r = chip.getBoundingClientRect();
+  tip.textContent = text;
+  tip.style.left = r.left + r.width / 2 + 'px';
+  tip.style.top = r.top + 'px';
+  tip.classList.add('on');
+  clearTimeout(tipTimer);
+  if (ms) tipTimer = setTimeout(() => tip.classList.remove('on'), ms);
+}
+document.addEventListener('pointerover', e => {
+  const chip = chipOf(e);
+  if (chip) tipAt(chip, chip.dataset.k.replace('_', ' ') + ' ' + hexOf(chip));
+});
+document.addEventListener('pointerout', e => {
+  if (chipOf(e)) tipTimer = setTimeout(() => tip.classList.remove('on'), 80);
+});
+document.addEventListener('click', async e => {
+  const copyBtn = e.target instanceof Element ? e.target.closest('[data-copy]') : null;
+  if (copyBtn) {
+    const label = copyBtn.dataset.label || (copyBtn.dataset.label = copyBtn.textContent);
+    try {
+      await navigator.clipboard.writeText(copyBtn.dataset.copy);
+      copyBtn.textContent = 'Copied';
+      clearTimeout(copyBtn._t);
+      copyBtn._t = setTimeout(() => copyBtn.textContent = label, 1600);
+    } catch {}
+    return;
+  }
+  const chip = chipOf(e);
+  if (!chip) return;
+  const hex = hexOf(chip);
+  try { await navigator.clipboard.writeText(hex); tipAt(chip, 'Copied ' + hex, 1400); }
+  catch { tipAt(chip, hex, 1400); }
+});
+addEventListener('scroll', () => tip.classList.remove('on'), { passive: true });
+"""
+
+TEMPLATE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gallery Zero · Terminal color themes after eight painters</title>
+<meta name="description" content="{description}">
+<link rel="canonical" href="{site}">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Gallery Zero">
+<meta property="og:description" content="{description}">
+<meta property="og:url" content="{site}">
+<meta property="og:image" content="{site}{og}">
+<meta property="og:image:width" content="{og_w}">
+<meta property="og:image:height" content="{og_h}">
+<meta property="og:image:alt" content="Gallery Zero: eight terminal windows, each in a theme after a different painter, stacked beside the title.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Gallery Zero">
+<meta name="twitter:description" content="{description}">
+<meta name="twitter:image" content="{site}{og}">
+<meta name="twitter:image:alt" content="Gallery Zero: eight terminal windows, each in a theme after a different painter, stacked beside the title.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:image/svg+xml,{favicon}">
+<style>
+{base_css}
+.easel {{ margin: 0; justify-self: center; width: min(100%, 700px); }}
+.easel figcaption {{ display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-top: 18px; font-size: 14px; color: var(--muted); }}
+.easel figcaption a {{ color: var(--ink); font-weight: 600; text-decoration: none; }}
+.easel figcaption a:hover {{ text-decoration: underline; }}
+.controls {{ display: flex; align-items: center; gap: 4px; margin-right: -6px; }}
+.dots {{ display: flex; align-items: center; }}
+.toggle {{ width: 28px; height: 28px; padding: 0; border: 0; border-radius: 50%; background: none; color: var(--muted);
+           cursor: pointer; display: grid; place-items: center; transition: color .15s, background-color .15s; }}
+.toggle:hover {{ color: var(--ink); background: var(--card); }}
+.toggle svg {{ width: 12px; height: 12px; fill: currentColor; }}
+.toggle .play, .toggle[data-state="paused"] .pause {{ display: none; }}
+.toggle[data-state="paused"] .play {{ display: block; }}
+.dots button {{ width: 20px; height: 20px; padding: 0; border: 0; background: none; cursor: pointer; display: grid; place-items: center; }}
+.dots button::after {{ content: ""; width: 7px; height: 7px; border-radius: 50%; background: color-mix(in srgb, var(--muted) 55%, var(--wall)); transition: background-color .3s, transform .3s; }}
+.dots button:hover::after {{ background: var(--muted); }}
+.dots button[aria-current="true"]::after {{ background: var(--ink); transform: scale(1.3); }}
+/* The easel: a terminal behind frames that take turns. The frames are laid so their
+   openings share a top edge and a width; the terminal fills the opening of the one on show
+   and tucks under its lip, and its type scales with the opening. */
+.gilt {{ position: relative; aspect-ratio: {easel_w} / {easel_h}; }}
+.gilt .frame {{ position: absolute; pointer-events: none; user-select: none; opacity: 0; transition: opacity .7s;
+                filter: drop-shadow(0 1px 1px rgb(0 0 0 / .45)) drop-shadow(0 14px 16px rgb(0 0 0 / .32)); }}
+.hero-term {{ position: absolute; left: {sight_left}; top: {sight_top}; width: {sight_w};
+              border-radius: 0; box-shadow: none; }}
+.term.hero-term {{ transition-property: background-color, color, height; }}
+{frames_css}
+.hero-term .bar {{ display: none; }}
+.hero-term pre {{ height: 100%; padding: 4.2cqi 5cqi 0; font-size: calc(88cqi / 26.4); line-height: 1.46; }}
 </style>
 </head>
 <body>
@@ -571,7 +728,7 @@ footer .shell {{ display: flex; flex-wrap: wrap; justify-content: space-between;
     </figure>
   </section>
 </div>
-<nav class="index" aria-label="Collections"><div class="shell">{nav}</div></nav>
+<nav class="index" aria-label="Collections"><div class="shell">{nav}<div class="ground-filter" id="ground-filter" role="group" aria-label="Filter by background" hidden><button type="button" data-ground="all" aria-pressed="true">All <span>{total}</span></button><button type="button" data-ground="dark" aria-pressed="false">Dark <span>{dark_total}</span></button><button type="button" data-ground="light" aria-pressed="false">Light <span>{light_total}</span></button></div></div></nav>
 <div class="shell">{rooms}</div>
 </main>
 <footer><div class="shell"><span>Gallery Zero. Palettes sampled from images of each painting. Themes licensed <a href="{repo}/blob/main/LICENSE">CC BY 4.0</a>.
@@ -650,88 +807,171 @@ document.getElementById('picker').addEventListener('change', e => pick(e.target.
 pick(app, false);
 
 const strip = document.querySelector('.index .shell');
-const links = [...strip.querySelectorAll('a')];
+const links = [...strip.querySelectorAll('a[data-room]')];
 const rooms = [...document.querySelectorAll('.room')];
+const filterBox = document.getElementById('ground-filter');
+const filterBtns = [...filterBox.querySelectorAll('button[data-ground]')];
 const inBand = new Set();
 let current;
-const io = new IntersectionObserver(entries => {{
-  for (const e of entries) e.isIntersecting ? inBand.add(e.target.id) : inBand.delete(e.target.id);
-  const id = rooms.find(r => inBand.has(r.id))?.id ?? null;
+function syncCurrent() {{
+  const id = rooms.find(r => !r.hidden && inBand.has(r.id))?.id ?? null;
   if (id === current) return;
   current = id;
   let left = 0;
   for (const a of links) {{
-    const on = a.hash === '#' + id;
+    const on = !a.hidden && a.hash === '#' + id;
     a.setAttribute('aria-current', on);
     if (on) left = a.offsetLeft - strip.offsetLeft - (strip.clientWidth - a.offsetWidth) / 2;
   }}
   strip.scrollTo({{ left, behavior: still ? 'auto' : 'smooth' }});
+}}
+const io = new IntersectionObserver(entries => {{
+  for (const e of entries) e.isIntersecting ? inBand.add(e.target.id) : inBand.delete(e.target.id);
+  syncCurrent();
 }}, {{ rootMargin: '-45% 0px -50% 0px' }});
 rooms.forEach(r => io.observe(r));
 
-const tip = document.createElement('div');
-tip.className = 'tip'; tip.setAttribute('role', 'status');
-document.body.append(tip);
-let tipTimer;
-const chipOf = e => e.target instanceof Element ? e.target.closest('.chips i') : null;
-function hexOf(chip) {{
-  const slot = '--' + chip.dataset.k.replace('_', '-');
-  return getComputedStyle(chip.closest('.term')).getPropertyValue(slot).trim();
-}}
-function tipAt(chip, text, ms) {{
-  const r = chip.getBoundingClientRect();
-  tip.textContent = text;
-  tip.style.left = r.left + r.width / 2 + 'px';
-  tip.style.top = r.top + 'px';
-  tip.classList.add('on');
-  clearTimeout(tipTimer);
-  if (ms) tipTimer = setTimeout(() => tip.classList.remove('on'), ms);
-}}
-document.addEventListener('pointerover', e => {{
-  const chip = chipOf(e);
-  if (chip) tipAt(chip, chip.dataset.k.replace('_', ' ') + ' ' + hexOf(chip));
-}});
-document.addEventListener('pointerout', e => {{
-  if (chipOf(e)) tipTimer = setTimeout(() => tip.classList.remove('on'), 80);
-}});
-document.addEventListener('click', async e => {{
-  const copyBtn = e.target instanceof Element ? e.target.closest('.copy-btn') : null;
-  if (copyBtn) {{
-    try {{
-      await navigator.clipboard.writeText(copyBtn.dataset.copy);
-      copyBtn.textContent = 'Copied';
-      clearTimeout(copyBtn._t);
-      copyBtn._t = setTimeout(() => copyBtn.textContent = 'Copy', 1600);
-    }} catch {{}}
-    return;
+function setGround(mode, remember) {{
+  const ground = mode === 'light' || mode === 'dark' ? mode : 'all';
+  filterBtns.forEach(b => b.setAttribute('aria-pressed', b.dataset.ground === ground));
+  for (const r of rooms) {{
+    let shown = 0;
+    for (const w of r.querySelectorAll('.work')) {{
+      const match = ground === 'all' || w.dataset.ground === ground;
+      w.hidden = !match;
+      if (match) shown++;
+    }}
+    r.hidden = shown === 0;
+    const navLink = links.find(a => a.dataset.room === r.id);
+    if (navLink) navLink.hidden = shown === 0;
   }}
-  const chip = chipOf(e);
-  if (!chip) return;
-  const hex = hexOf(chip);
-  try {{ await navigator.clipboard.writeText(hex); tipAt(chip, 'Copied ' + hex, 1400); }}
-  catch {{ tipAt(chip, hex, 1400); }}
+  syncCurrent();
+  if (!remember) return;
+  const url = new URL(location.href);
+  ground === 'all' ? url.searchParams.delete('ground') : url.searchParams.set('ground', ground);
+  history.replaceState(history.state, '', url);
+}}
+filterBox.hidden = false;
+filterBox.addEventListener('click', e => {{
+  const btn = e.target instanceof Element ? e.target.closest('button[data-ground]') : null;
+  if (btn) setGround(btn.dataset.ground, true);
 }});
-addEventListener('scroll', () => tip.classList.remove('on'), {{ passive: true }});
+const initGround = (new URLSearchParams(location.search).get('ground') || '').toLowerCase();
+if (initGround === 'light' || initGround === 'dark') setGround(initGround, false);
+{swatch_js}
 </script>
 </body>
 </html>
 """
 
-ANSI_CSS = "\n".join(f".c-{k.replace('_', '-')} {{{{ color: var(--{k.replace('_', '-')}); }}}}" for k in ANSI)
-TEMPLATE = TEMPLATE.replace("{ansi_css}", ANSI_CSS)
+ROOM_TEMPLATE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title}</title>
+<meta name="description" content="{description}">
+<link rel="canonical" href="{room_url}">
+<meta property="og:type" content="website">
+<meta property="og:title" content="{title}">
+<meta property="og:description" content="{description}">
+<meta property="og:url" content="{room_url}">
+<meta property="og:image" content="{site}{og}">
+<meta property="og:image:width" content="{og_w}">
+<meta property="og:image:height" content="{og_h}">
+<meta property="og:image:alt" content="Gallery Zero: terminal color themes from the {artist} collection.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="{title}">
+<meta name="twitter:description" content="{description}">
+<meta name="twitter:image" content="{site}{og}">
+<meta name="twitter:image:alt" content="Gallery Zero: terminal color themes from the {artist} collection.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:image/svg+xml,{favicon}">
+<style>
+{base_css}
+</style>
+</head>
+<body>
+<nav class="index" aria-label="Collections"><div class="shell"><a class="back" href="../">&larr; Gallery Zero</a>{nav}</div></nav>
+<main>
+<div class="shell">
+  <header class="room-head">
+    <h1>{artist}</h1>
+    <p class="lede">{lede}</p>
+    {intro}
+    <fieldset class="picker" id="picker" hidden><legend>Your terminal</legend><div class="pills">{pills}</div></fieldset>
+    <script>
+    const TERMINALS = {terminals};
+    let app = (new URLSearchParams(location.search).get('terminal') || '').toLowerCase().replace(/^iterm$/, 'iterm2');
+    if (!Object.hasOwn(TERMINALS, app)) {{ try {{ app = localStorage.getItem('gallery-zero-terminal'); }} catch {{}} }}
+    if (!Object.hasOwn(TERMINALS, app)) app = /Linux/.test(navigator.userAgent) && !/Android/.test(navigator.userAgent) ? 'ghostty' : 'terminal';
+    document.getElementById('picker').hidden = false;
+    document.querySelector('#picker input[value="' + app + '"]').checked = true;
+    </script>
+    <div class="actions">
+      <a class="btn primary dl" id="dl-room" href="{zip}" data-room="{slug}" download>Download all {count}</a>
+      <button type="button" class="btn ghost" data-copy="{room_url}">Copy room link</button>
+      <a class="btn ghost" href="{repo}/tree/main/{slug}">Collection notes</a>
+    </div>
+    <p class="install"><span id="install-help">{install_help}</span> Click any swatch to copy its hex.</p>
+    <div class="cli">
+      <span class="cli-label" id="cli-label">{cli_label}</span>
+      <div class="cmd"><code id="install-cmd">{install_cmd}</code><button type="button" class="copy-btn" id="install-copy" data-copy="{install_cmd}">Copy</button></div>
+    </div>
+  </header>
+  <section class="works" aria-label="{artist} themes">{cards}</section>
+</div>
+</main>
+<footer><div class="shell"><span>Gallery Zero · <a href="../">All collections</a>. Palettes sampled from images of each painting. Themes licensed <a href="{repo}/blob/main/LICENSE">CC BY 4.0</a>.</span>
+<span><a href="{repo}/blob/main/TECHNIQUES.md">How the profiles are built</a> · <a href="{repo}">Source</a></span></div></footer>
+<script>
+function fileOf(name, terminalFile) {{
+  if (app === 'terminal') return terminalFile;
+  const t = TERMINALS[app], dl = t.port || app;
+  return '../terminals/' + dl + '/' + encodeURIComponent([...name].filter(ch => !t.unsafe.includes(ch)).join('') + t.ext);
+}}
+function pick(next, remember) {{
+  app = next;
+  const t = TERMINALS[app], dl = t.port || app, suffix = dl === 'terminal' ? '' : '-' + dl;
+  document.querySelectorAll('a.dl[data-name]').forEach(a => a.href = fileOf(a.dataset.name, a.dataset.file));
+  document.getElementById('dl-room').href = '../gallery-zero-' + '{slug}' + suffix + '.zip';
+  document.getElementById('install-help').innerHTML = t.help;
+  document.getElementById('cli-label').innerHTML = t.cliLabel;
+  document.getElementById('install-cmd').textContent = t.cmd;
+  document.getElementById('install-copy').dataset.copy = t.cmd;
+  if (!remember) return;
+  try {{ localStorage.setItem('gallery-zero-terminal', app); }} catch {{}}
+  const url = new URL(location.href);
+  app === 'terminal' ? url.searchParams.delete('terminal') : url.searchParams.set('terminal', app);
+  history.replaceState(history.state, '', url);
+}}
+document.getElementById('picker').addEventListener('change', e => pick(e.target.value, true));
+pick(app, false);
+{swatch_js}
+</script>
+</body>
+</html>
+"""
 
 
 def build(out: Path) -> None:
     collections = load()
+    featured = featured_works(collections)
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
     (out / "index.html").write_text(render(collections), encoding="utf-8")
     (out / ".nojekyll").write_text("")
+    (out / "sitemap.xml").write_text(render_sitemap(collections), encoding="utf-8")
+    (out / "robots.txt").write_text(f"User-agent: *\nAllow: /\nSitemap: {SITE_URL}sitemap.xml\n", encoding="utf-8")
     shutil.copy2(OG_SOURCE, out / OG_NAME)
     shutil.copy2(ROOT / "install.sh", out / "install.sh")
     for frame in FRAMES:
         shutil.copy2(ROOT / "tools" / "assets" / frame["file"], out / frame["file"])
+    for c, pick in zip(collections, featured, strict=True):
+        room_dir = out / c["slug"]
+        room_dir.mkdir(exist_ok=True)
+        (room_dir / "index.html").write_text(render_room(c, collections, pick), encoding="utf-8")
     with zipfile.ZipFile(out / ZIP_NAME, "w", zipfile.ZIP_DEFLATED) as zf:
         for c in collections:
             with zipfile.ZipFile(out / room_zip(c["slug"]), "w", zipfile.ZIP_DEFLATED) as room:
